@@ -105,6 +105,9 @@ Fixes
 - ``make_b0map``, ``make_t2smap``, ``get_gridded_trajectory``,
   ``connect_gradient`` and ``min_length_connection`` raise a clear error instead
   of an ``UnboundLocalError`` on unsupported inputs (:gh:`435`).
+- The ``hann``, ``hanning`` and ``hamming`` windows in
+  :func:`~mrinufft.extras.low_frequency` are zeroed outside the threshold
+  radius instead of wrapping periodically (:gh:`443`).
 
 1.6.0 (2026-10-29)
 ------------------
