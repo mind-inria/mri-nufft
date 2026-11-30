@@ -14,6 +14,7 @@ from mrinufft._array_compat import _array_to_numpy
 FINUFFT_AVAILABLE = True
 try:
     import finufft
+    from packaging.version import Version
     from finufft._interfaces import Plan
 except ImportError:
     FINUFFT_AVAILABLE = False
@@ -37,9 +38,8 @@ class RawFinufftPlan:
         self.eps = float(eps)
         self.n_trans = n_trans
         self.n_samples = len(samples)
-
-        if finufft.__version__ >= "2.6.0":
-            kwargs["allow_eps_too_small"] = 1
+        if Version(finufft.__version__).release >= (2, 6):
+            kwargs |= {"allow_tol_too_small": 1, "showwarn": 0}
 
         self.plan = Plan(
             2,
@@ -230,7 +230,6 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
             shape=volume_shape,
             upsampfac=osf,
             spreadinterponly=1,
-            spread_kerevalmeth=0,
             **kwargs,
         )
         density_comp = np.ones(kspace_loc.shape[0], dtype=grid_op.cpx_dtype)
