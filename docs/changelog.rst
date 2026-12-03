@@ -108,6 +108,9 @@ Fixes
 - The ``hann``, ``hanning`` and ``hamming`` windows in
   :func:`~mrinufft.extras.low_frequency` are zeroed outside the threshold
   radius instead of wrapping periodically (:gh:`443`).
+- The gradient with respect to the field map of the forward operator
+  (``make_autograd(wrt_field_map=True)``) is correct for complex images: it
+  missed the complex conjugate of the image.
 
 1.6.0 (2026-10-29)
 ------------------
