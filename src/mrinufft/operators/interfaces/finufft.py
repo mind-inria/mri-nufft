@@ -22,6 +22,14 @@ except ImportError:
 DTYPE_R2C = {"float32": "complex64", "float64": "complex128"}
 
 
+def _compat_opts(kwargs):
+    """Add the options needed by the installed finufft version."""
+    if Version(finufft.__version__).release >= (2, 6):
+        # The default eps is flagged as unachievable in single precision.
+        return {"allow_tol_too_small": 1, "showwarn": 0, **kwargs}
+    return kwargs
+
+
 class RawFinufftPlan:
     """Light wrapper around the guru interface of finufft."""
 
@@ -38,8 +46,6 @@ class RawFinufftPlan:
         self.eps = float(eps)
         self.n_trans = n_trans
         self.n_samples = len(samples)
-        if Version(finufft.__version__).release >= (2, 6):
-            kwargs |= {"allow_tol_too_small": 1, "showwarn": 0}
 
         self.plan = Plan(
             2,
@@ -47,7 +53,7 @@ class RawFinufftPlan:
             self.n_trans,
             self.eps,
             dtype=DTYPE_R2C[str(samples.dtype)],
-            **kwargs,
+            **_compat_opts(kwargs),
         )
         self.grad_plan: Plan
 
@@ -190,7 +196,7 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
             self.raw_op.eps,
             dtype=DTYPE_R2C[str(self.samples.dtype)],
             isign=1,
-            **kwargs,
+            **_compat_opts(kwargs),
         )
         self.raw_op._set_pts(typ="grad", samples=self.samples)
 

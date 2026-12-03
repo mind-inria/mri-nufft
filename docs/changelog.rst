@@ -52,6 +52,11 @@ New features
 - ``write_trajectory(pad_to_multiple_of_4=True)`` pads the gradient waveforms to a
   multiple of four samples (:gh:`423`).
 - The API stability and deprecation policy, and this changelog.
+- :func:`~mrinufft.io.read_trajectory` returns the acquisition metadata of the file
+  as an ``Acquisition`` in ``params["acq"]``, and its parameters can be passed back
+  to :func:`~mrinufft.io.write_trajectory` (:gh:`438`).
+- ``read_trajectory(clip=False)`` keeps the k-space locations exceeding the
+  normalization factor instead of clipping them (:gh:`440`).
 - The package ships its type annotations (``py.typed``). The ``op``, ``adj_op``,
   ``gram_op``, ``data_consistency`` and ``pinv_solver`` methods of the operators
   return the array library they are given (NumPy or PyTorch), and ``get_density``,
@@ -72,6 +77,10 @@ Improvements
 Fixes
 ^^^^^
 
+- The ``finufft`` backend works with finufft 2.6, which raises an error for the
+  tolerances it predicts to be unreachable, such as the default ``eps`` in single
+  precision. They are allowed, as with earlier versions, and finufft warnings are
+  silenced: pass ``showwarn=1`` to the operator to see them (:gh:`426`).
 - ESPIRiT gives accurate sensitivity maps again after the PISCO refactor of 1.6.0,
   and PISCO is warm-started and keeps single precision (:gh:`424`).
 - With a complex (B0 + R2*) field map, the off-resonance histogram keeps the B0
