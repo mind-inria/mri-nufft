@@ -96,7 +96,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install Python dependencies
-        run: uv sync --extra test --extra finufft --extra mlx-nufft
+        run: uv sync --extra test --extra finufft --extra mlx-nufft --extra autodiff
 
       - name: Run MLX NUFFT tests
         run: |
