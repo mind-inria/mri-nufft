@@ -16,13 +16,13 @@ New features
 ^^^^^^^^^^^^
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
-  trajectory, as ``finufft`` does.
+  trajectory, as ``finufft`` does (:gh:`447`).
 
 Improvements
 ^^^^^^^^^^^^
 
 - The ``mlx-nufft`` extra accepts every ``0.3.x`` release of mlx-nufft from
-  0.3.3 instead of exactly 0.3.3.
+  0.3.3 instead of exactly 0.3.3 (:gh:`447`).
 
 1.7.0 (2026-12-03)
 ------------------
