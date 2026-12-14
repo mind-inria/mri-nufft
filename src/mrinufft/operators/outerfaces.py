@@ -76,8 +76,12 @@ if DEEPINV_AVAILABLE:
             try:
                 return super().__getattr__(name)
             except AttributeError:
-                operator = super().__getattr__("_operator")
-                return getattr(operator, name)
+                # nn.Module.__getattr__ only looks up parameters, buffers and
+                # submodules: the wrapped operator is a plain instance attribute
+                # (absent while the base class initializes).
+                if "_operator" not in self.__dict__:
+                    raise
+                return getattr(self.__dict__["_operator"], name)
 
 
 if MRPRO_AVAILABLE:

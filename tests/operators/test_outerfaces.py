@@ -135,6 +135,7 @@ def test_deepinv(nufft, viewed_as_real):
 
     physics = nufft.make_deepinv_phy(viewed_as_real=viewed_as_real)
     assert isinstance(physics, DeepInvPhyNufft)
+    assert physics.nufft_op is nufft  # attributes of the operator are delegated
 
     x = torch.from_numpy(image_from_op(nufft))
     y = torch.from_numpy(kspace_from_op(nufft))
