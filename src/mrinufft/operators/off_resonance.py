@@ -232,6 +232,24 @@ class MRIFourierCorrected(FourierOperatorBase):
         return self._fourier_op.n_samples
 
     @property
+    def samples(self) -> NDArray:
+        """Sample locations of the underlying operator."""
+        return self._fourier_op.samples
+
+    @samples.setter
+    def samples(self, new_samples: NDArray) -> None:
+        self.update_samples(new_samples)
+
+    def update_samples(self, new_samples: NDArray, *, unsafe: bool = False) -> None:
+        """Update the sample locations of the underlying operator.
+
+        The interpolators depend on the readout time and the field map only, so
+        they are kept: the readout must be the same, e.g. for the frames of a
+        dynamic acquisition sampled on different trajectories.
+        """
+        self._fourier_op.update_samples(new_samples, unsafe=unsafe)
+
+    @property
     def density(self) -> NDArray | None:
         """Density compensation of the underlying operator."""
         return self._fourier_op.density
