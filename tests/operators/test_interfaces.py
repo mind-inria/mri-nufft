@@ -38,6 +38,7 @@ from helpers import (
         "mlx-nufft",
         "cufinufft",
         "ducc0",
+        "grog",
         "gpunufft",
         "sigpy",
         "torchkbnufft-cpu",
@@ -167,6 +168,8 @@ def test_interfaces_accuracy_forward(
     operator, native_interface, image_data, ref_operator
 ):
     """Compare the forward operator to the reference backend."""
+    if operator.backend == "grog":
+        pytest.skip("GROG uses a neighbor-expanded geometric sampling grid.")
     kspace_nufft = operator.op(to_interface(image_data, native_interface))
     kspace_nufft = from_interface(kspace_nufft, native_interface).squeeze()
     kspace_ref = ref_operator.op(image_data).squeeze()
@@ -177,6 +180,8 @@ def test_interfaces_accuracy_backward(
     operator, native_interface, kspace_data, ref_operator
 ):
     """Compare the adjoint operator to the reference backend."""
+    if operator.backend == "grog":
+        pytest.skip("GROG uses a neighbor-expanded geometric sampling grid.")
     image_nufft = operator.adj_op(to_interface(kspace_data, native_interface))
     image_nufft = from_interface(image_nufft, native_interface).squeeze()
     image_ref = ref_operator.adj_op(kspace_data).squeeze()

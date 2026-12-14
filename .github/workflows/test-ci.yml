@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [finufft, pynfft, pynufft-cpu, bart, sigpy, torchkbnufft-cpu, ducc0]
+        backend: [finufft, pynfft, pynufft-cpu, bart, sigpy, torchkbnufft-cpu, ducc0, grog]
         exclude:
           - backend: bart
           - backend: pynufft-cpu
@@ -204,7 +204,7 @@ jobs:
       - name: Install Python deps
         shell: bash
         run: |
-          uv sync --extra test --extra dev --extra finufft --extra cufinufft --extra sigpy --extra gpunufft --extra extra --extra autodiff --extra mrpro --extra doc --extra io
+          uv sync --extra test --extra dev --extra finufft --extra cufinufft --extra sigpy --extra gpunufft --extra grog --extra extra --extra autodiff --extra mrpro --extra doc --extra io
         
       - name: Run examples
         shell: bash

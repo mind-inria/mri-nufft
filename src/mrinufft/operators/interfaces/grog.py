@@ -3,12 +3,20 @@
 import numpy as np
 
 from mrinufft._array_compat import _array_to_numpy, _module_available, with_torch
-from mrinufft._utils import proper_trajectory
+from mrinufft._utils import _fill_doc, proper_trajectory
 from mrinufft.operators.base import FourierOperatorBase
 
 GROG_AVAILABLE = _module_available("pygrog")
 
+_GROG_DOCS = {
+    "density": "Additional density compensation weights.",
+    "n_coils": "Number of coils. Default is 1.",
+    "n_batchs": "Number of batches. Default is 1.",
+    "smaps": "Sensitivity maps with shape ``(n_coils, *shape)``.",
+}
 
+
+@_fill_doc(_GROG_DOCS)
 class MRIGrog(FourierOperatorBase):
     """MRI operator using PyGROG's geometric sparse Fourier transform.
 
@@ -19,13 +27,13 @@ class MRIGrog(FourierOperatorBase):
     shape : tuple[int, ...]
         Image-space shape. GROG supports 2D and 3D images.
     density : array, optional
-        Additional density compensation weights.
+        ${density}
     n_coils : int, optional
-        Number of coils. Default is 1.
+        ${n_coils}
     n_batchs : int, optional
-        Number of batches. Default is 1.
+        ${n_batchs}
     smaps : array, optional
-        Sensitivity maps with shape ``(n_coils, *shape)``.
+        ${smaps}
     oversamp : float, optional
         Cartesian grid oversampling factor. Default is 2.
     kernel_width : int, optional
@@ -106,20 +114,16 @@ class MRIGrog(FourierOperatorBase):
         }
         self._sparse_fft_class = SparseFFT
         self.device = device
-        self._build_grog()
-        self._make_raw_op()
+        self._build_operator()
 
-    def _build_grog(self):
-        """Create a GROG plan for the current trajectory."""
+    def _build_operator(self):
+        """Create the GROG plan and its sparse FFT operator."""
         coords = proper_trajectory(self.samples, normalize="unit") * np.asarray(
             self.shape, dtype=self.samples.dtype
         )
         self.grog = self._grog_interpolator_class(
             self.shape, coords, **self._grog_options
         )
-
-    def _make_raw_op(self):
-        """Create the low-level GROG FFT operator from the calibrated plan."""
         self.raw_op = self._sparse_fft_class(
             plan=self.grog.fft_plan(), smaps=self.smaps, device=self.device
         )
@@ -141,13 +145,15 @@ class MRIGrog(FourierOperatorBase):
             )
         time_map = self._grog_options["time_map"]
         if time_map is not None and len(time_map) != len(samples):
-            raise ValueError(
-                "Updating the trajectory requires a matching `time_map`."
-            )
+            raise ValueError("Updating the trajectory requires a matching `time_map`.")
         self._samples = samples
         self.compute_density(self._density_method)
-        self._build_grog()
-        self._make_raw_op()
+        self._build_operator()
+
+    @property
+    def n_samples(self):
+        """Number of sparse grid samples, including GROG's neighbor expansion."""
+        return self.raw_op.n_samples
 
     @property
     def smaps(self):
@@ -163,8 +169,15 @@ class MRIGrog(FourierOperatorBase):
         ):
             new_smaps = np.asarray(_array_to_numpy(new_smaps), dtype=np.complex64)
         FourierOperatorBase.smaps.fset(self, new_smaps)
-        if hasattr(self, "grog"):
-            self._make_raw_op()
+        if hasattr(self, "raw_op"):
+            import torch
+
+            self.raw_op.smaps = (
+                None if self.smaps is None else torch.as_tensor(self.smaps)
+            )
+            self.raw_op._conj_smaps = (
+                None if self.smaps is None else self.raw_op.smaps.conj()
+            )
 
     @with_torch
     def op(self, image):
@@ -177,7 +190,9 @@ class MRIGrog(FourierOperatorBase):
             image = image.reshape(self.n_batchs, *self.shape)
         else:
             image = image.reshape(self.n_batchs, self.n_coils, *self.shape)
-        return self._safe_squeeze(self.raw_op.forward(image)) * self._op_scale
+        kspace = self.raw_op.forward(image)
+        kspace = kspace.reshape(*kspace.shape[: -len(self.raw_op.natural_shape)], -1)
+        return self._safe_squeeze(kspace) * self._op_scale
 
     @with_torch
     def adj_op(self, coeffs):
@@ -194,6 +209,8 @@ class MRIGrog(FourierOperatorBase):
                 device=coeffs.device,
                 dtype=coeffs.real.dtype,
             )
+            if density.numel() == len(self.samples):
+                density = density.repeat_interleave(self.raw_op.natural_shape[-1])
             coeffs = coeffs * density.reshape((1,) * (coeffs.ndim - 1) + (-1,))
         image = self.raw_op.adjoint(coeffs)
         return self._safe_squeeze(image) * self._op_scale

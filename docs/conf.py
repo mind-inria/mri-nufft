@@ -120,7 +120,7 @@ sphinx_gallery_conf = {
     "parallel": True,
     "matplotlib_animations": (True, "mp4"),
     "first_notebook_cell": (
-        "!pip install mri-nufft[cufinufft,finufft,gpunufft,extra,autodiff]\n"
+        "!pip install mri-nufft[cufinufft,finufft,gpunufft,grog,extra,autodiff]\n"
         "!pip install brainweb-dl fastmri"
     ),  # for binder and colab
 }
