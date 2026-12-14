@@ -1,17 +1,23 @@
 """Test the interfaces module."""
 
 import numpy as np
+import numpy.testing as npt
 import pytest
-from pytest_cases import parametrize_with_cases, parametrize, fixture
+from pytest import fixture
 from mrinufft import get_operator
-from case_trajectories import CasesTrajectories
 
 from helpers import (
-    kspace_from_op,
-    image_from_op,
-    to_interface,
+    CasesTrajectories,
+    assert_adjoint,
+    backend_interfaces,
+    case_id,
+    cases_of,
     from_interface,
-    param_array_interface,
+    image_from_op,
+    kspace_from_op,
+    param_backends,
+    parametrize_array_interface,
+    to_interface,
 )
 
 # #########################
@@ -22,10 +28,9 @@ from helpers import (
 # All the test below will be perform on those operators.
 
 
-@fixture(scope="module")
-@parametrize(
-    "backend",
-    [
+@fixture(
+    scope="module",
+    params=param_backends(
         "bart",
         "pynfft",
         "pynufft-cpu",
@@ -38,30 +43,42 @@ from helpers import (
         "torchkbnufft-cpu",
         "torchkbnufft-gpu",
         "tensorflow",
-    ],
+    ),
 )
-@parametrize_with_cases("kspace_locs, shape", cases=CasesTrajectories)
-def operator(
-    request,
-    backend="pynfft",
-    kspace_locs=None,
-    shape=None,
-    n_coils=1,
-):
-    """Generate an operator."""
-    if backend in ["pynfft", "sigpy"] and kspace_locs.shape[-1] == 3:
-        pytest.skip("3D for slow cpu is not tested")
-    return get_operator(backend)(kspace_locs, shape, n_coils=n_coils, smaps=None)
-
-
-@fixture(scope="session", autouse=True)
-def ref_backend(request):
-    """Get the reference backend from the CLI."""
-    return request.config.getoption("ref")
+def backend(request):
+    """Backend under test."""
+    return request.param
 
 
 @fixture(scope="module")
-def ref_operator(request, operator, ref_backend):
+def native_interface(backend):
+    """First array interface accepted by the backend."""
+    return backend_interfaces(backend)[0]
+
+
+@fixture(
+    scope="module",
+    params=cases_of(
+        CasesTrajectories, "random2D", "random3D", "radial2D", "radial3D", "grid2D"
+    ),
+    ids=case_id,
+)
+def trajectory(request):
+    """Sampling pattern and image shape."""
+    return request.param()
+
+
+@fixture(scope="module")
+def operator(backend, trajectory):
+    """Generate an operator."""
+    kspace_locs, shape = trajectory
+    if backend in ["pynfft", "sigpy"] and kspace_locs.shape[-1] == 3:
+        pytest.skip("3D for slow cpu is not tested")
+    return get_operator(backend)(kspace_locs, shape, n_coils=1, smaps=None)
+
+
+@fixture(scope="module")
+def ref_operator(operator, ref_backend):
     """Generate a NFFT operator, matching the property of the first operator."""
     samples = operator.samples
     if operator.backend == "torchkbnufft-cpu" or operator.backend == "torchkbnufft-gpu":
@@ -84,79 +101,90 @@ def kspace_data(operator):
     return kspace_from_op(operator)
 
 
-@fixture(scope="module")
-def wrong_kspace_data(operator):
-    """Generate a random image. Remains constant for the module."""
-    wrong_n_samples = operator.n_samples + 10
-    kspace = (1j * np.random.randn(operator.n_coils, wrong_n_samples)).astype(
-        operator.cpx_dtype
-    )
-    kspace += np.random.randn(operator.n_coils, wrong_n_samples).astype(
-        operator.cpx_dtype
-    )
-    return kspace
+@pytest.mark.parametrize(
+    "backend,name",
+    [
+        pytest.param(backend, name, marks=pytest.mark.backend(backend), id=backend)
+        for backend, name in [
+            ("finufft", "MRIfinufft"),
+            ("mlx-nufft", "MRIMlxNUFFT"),
+            ("cufinufft", "MRICufiNUFFT"),
+            ("ducc0", "MRIDUCC0"),
+            ("tensorflow", "MRITensorflowNUFFT"),
+            ("pynufft-cpu", "MRIPynufft"),
+            ("pynfft", "MRInfft"),
+            ("gpunufft", "MRIGpuNUFFT"),
+            ("torchkbnufft-cpu", "TorchKbNUFFTcpu"),
+            ("torchkbnufft-gpu", "TorchKbNUFFTgpu"),
+        ]
+    ]
+    + [("numpy", "MRInumpy")],
+)
+def test_get_operator(backend, name):
+    """Test the get_operator function."""
+    assert get_operator(backend).__name__ == name
 
 
-@fixture(scope="module")
-def wrong_image_data(operator):
-    """Generate a random image. Remains constant for the module."""
-    wrong_shape = (operator.shape[0] + 10, operator.shape[1] + 1)
-    if operator.smaps is None:
-        img = np.random.randn(operator.n_coils, *wrong_shape).astype(operator.cpx_dtype)
-    elif operator.smaps is not None and operator.n_coils > 1:
-        img = np.random.randn(*wrong_shape).astype(operator.cpx_dtype)
-    img += 1j * np.random.randn(*img.shape).astype(operator.cpx_dtype)
-    return img
+def test_get_operator_fail():
+    """Test the get_operator function."""
+    with pytest.raises(ValueError):
+        get_operator("unknown")
 
 
-@param_array_interface
-def test_interfaces_accuracy_forward(
-    operator, array_interface, image_data, ref_operator
+@parametrize_array_interface()
+def test_interfaces_array_types(
+    operator, native_interface, array_interface, image_data, kspace_data
 ):
-    """Compare the interface to the raw NUDFT implementation."""
-    image_data_ = to_interface(image_data, array_interface)
-    kspace_nufft = operator.op(image_data_).squeeze()
-    kspace_ref = ref_operator.op(image_data).squeeze()
+    """Outputs follow the input array type and device, and match across types.
 
-    kspace_nufft = from_interface(kspace_nufft, array_interface)
+    The other tests only use the native interface of the backend.
+    """
+    image = to_interface(image_data, array_interface)
+    kspace = to_interface(kspace_data, array_interface)
+    image_ref = to_interface(image_data, native_interface)
+    kspace_ref = to_interface(kspace_data, native_interface)
+    for out, ref in [
+        (operator.op(image), operator.op(image_ref)),
+        (operator.adj_op(kspace), operator.adj_op(kspace_ref)),
+        (
+            operator.data_consistency(image, kspace),
+            operator.data_consistency(image_ref, kspace_ref),
+        ),
+    ]:
+        assert type(out) is type(image)
+        assert getattr(out, "device", None) == getattr(image, "device", None)
+        ref = from_interface(ref, native_interface)
+        npt.assert_allclose(
+            from_interface(out, array_interface),
+            ref,
+            rtol=1e-3,
+            atol=1e-3 * np.abs(ref).max(),
+        )
+
+
+def test_interfaces_accuracy_forward(
+    operator, native_interface, image_data, ref_operator
+):
+    """Compare the forward operator to the reference backend."""
+    kspace_nufft = operator.op(to_interface(image_data, native_interface))
+    kspace_nufft = from_interface(kspace_nufft, native_interface).squeeze()
+    kspace_ref = ref_operator.op(image_data).squeeze()
     assert np.percentile(abs(kspace_nufft - kspace_ref) / abs(kspace_ref), 95) < 1e-1
 
 
-@param_array_interface
 def test_interfaces_accuracy_backward(
-    operator, array_interface, kspace_data, ref_operator
+    operator, native_interface, kspace_data, ref_operator
 ):
-    """Compare the interface to the raw NUDFT implementation."""
-    kspace_data_ = to_interface(kspace_data, array_interface)
-
-    image_nufft = operator.adj_op(kspace_data_).squeeze()
+    """Compare the adjoint operator to the reference backend."""
+    image_nufft = operator.adj_op(to_interface(kspace_data, native_interface))
+    image_nufft = from_interface(image_nufft, native_interface).squeeze()
     image_ref = ref_operator.adj_op(kspace_data).squeeze()
-
-    image_nufft = from_interface(image_nufft, array_interface)
     assert np.percentile(abs(image_nufft - image_ref) / abs(image_ref), 95) < 1e-1
 
 
-@param_array_interface
-def test_interfaces_autoadjoint(operator, array_interface):
+def test_interfaces_autoadjoint(operator, native_interface):
     """Test the adjoint property of the operator."""
-    reldiff = np.zeros(10)
-    for i in range(10):
-        img_data = to_interface(image_from_op(operator), array_interface)
-        ksp_data = to_interface(kspace_from_op(operator), array_interface)
-        kspace = operator.op(img_data)
-
-        rightadjoint = np.vdot(
-            from_interface(kspace, array_interface),
-            from_interface(ksp_data, array_interface),
-        )
-
-        image = operator.adj_op(ksp_data)
-        leftadjoint = np.vdot(
-            from_interface(img_data, array_interface),
-            from_interface(image, array_interface),
-        )
-        reldiff[i] = abs(rightadjoint - leftadjoint) / abs(leftadjoint)
-    assert np.mean(reldiff) < 5e-5
+    assert_adjoint(operator, native_interface)
 
 
 def test_interface_lipschitz(operator):
@@ -177,33 +205,19 @@ def test_interface_lipschitz(operator):
     assert np.mean(L) < 1.1 * spec_rad
 
 
-@param_array_interface
-def test_check_shape_pass(operator, array_interface, image_data, kspace_data):
-    """Compare the interface to the raw NUDFT implementation."""
-    image_data_ = to_interface(image_data, array_interface)
-    try:
-        operator.check_shape(image=image_data_)
-        operator.check_shape(ksp=kspace_data)
-    except ValueError:
-        pytest.fail("Unexpected ValueError raised")
+def test_check_shape():
+    """Image and k-space are checked on their trailing dimensions.
 
-
-######################
-# Check shape tests  #
-######################
-
-
-@param_array_interface
-def test_check_shape_fail_image(operator, array_interface, wrong_image_data):
-    """Compare the interface to the raw NUDFT implementation."""
-    image_data_ = to_interface(wrong_image_data, array_interface)
+    ``check_shape`` is only implemented in the base class.
+    """
+    samples, shape = CasesTrajectories().case_grid2D()
+    operator = get_operator("numpy")(samples, shape)
+    operator.check_shape(
+        image=np.zeros((2, 3, *shape)), ksp=np.zeros((2, 3, operator.n_samples))
+    )
     with pytest.raises(ValueError):
-        operator.check_shape(image=image_data_)
-
-
-@param_array_interface
-def test_check_shape_fail_kspace(operator, array_interface, wrong_kspace_data):
-    """Compare the interface to the raw NUDFT implementation."""
-    kspace_data_ = to_interface(wrong_kspace_data, array_interface)
+        operator.check_shape(image=np.zeros((shape[0] + 10, shape[1] + 1)))
     with pytest.raises(ValueError):
-        operator.check_shape(ksp=kspace_data_)
+        operator.check_shape(ksp=np.zeros((1, operator.n_samples + 10)))
+    with pytest.raises(ValueError):
+        operator.check_shape()

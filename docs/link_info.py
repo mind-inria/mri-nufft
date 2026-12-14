@@ -32,8 +32,8 @@ def linkcode_resolve_file_suffix(domain, info):
     obj = getattr(module, objname)  # get the object, i.e. `module.obj`
     # inspect will find the canonical module for the object
     realmodule = obj if inspect.ismodule(obj) else inspect.getmodule(obj)
-    if realmodule is None or realmodule.__file__ is None:
-        return
+    if realmodule is None or getattr(realmodule, "__file__", None) is None:
+        return None
     abspath = pl.Path(
         realmodule.__file__
     )  # absolute path to the file containing the object
@@ -55,6 +55,9 @@ def linkcode_resolve_file_suffix(domain, info):
         if abspath.is_relative_to(toplevel_path):
             filepath = abspath.relative_to(toplevel_path)
             break
+    else:
+        # Re-exported from another package (e.g. enum.StrEnum), nothing to link to.
+        return None
 
     # Now let's make it relative to the same directory in the correct src folder.
     for src_path in module_src_abs_paths:

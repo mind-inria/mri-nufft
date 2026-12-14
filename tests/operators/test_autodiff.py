@@ -1,76 +1,84 @@
 """Test the autodiff functionnality."""
 
 import numpy as np
-from numpy.typing import NDArray
 from numpy.testing import assert_allclose
 from mrinufft.operators.interfaces.nudft_numpy import get_fourier_matrix
 from mrinufft._array_compat import _array_to_torch
-import pytest
-from pytest_cases import parametrize_with_cases, parametrize, fixture
-from case_trajectories import CasesTrajectories
+from pytest import fixture
 from mrinufft.operators import get_operator, MRIFourierCorrected
 
 from helpers import (
+    CasesTrajectories,
+    case_id,
+    cases_of,
     kspace_from_op,
     image_from_op,
     to_interface,
     assert_almost_allclose,
     batched_smaps_from_op,
+    param_backends,
+    parametrize_array_interface,
+    random_smaps,
 )
 
-TORCH_AVAILABLE = True
 try:
     import torch
 except ImportError:
-    TORCH_AVAILABLE = False
+    pass
+
+# n_batchs, n_coils, sense, field_map
+_CONFIGS = [
+    (1, 1, False, False),
+    (1, 4, True, False),
+    (1, 4, False, False),
+    (2, 4, True, False),
+    (2, 4, False, False),
+    (1, 4, True, True),
+    (2, 4, True, True),
+]
+# The paired batch is only relevant with SENSE, and without field map.
+CONFIGS = [(*c, 0) for c in _CONFIGS] + [
+    (*c, paired) for paired in (1, 3) for c in _CONFIGS if c[2] and not c[3]
+]
+
+
+@fixture(
+    scope="module",
+    params=param_backends("cufinufft", "finufft", "gpunufft", "mlx-nufft"),
+)
+def backend(request):
+    """Backend under test."""
+    return request.param
+
+
+@fixture(
+    scope="module",
+    params=cases_of(
+        CasesTrajectories, "grid2D", "nyquist_radial2D", "nyquist_lowmem_radial3D"
+    ),
+    ids=case_id,
+)
+def trajectory(request):
+    """Sampling pattern and image shape."""
+    return request.param()
+
+
+@fixture(
+    scope="module",
+    params=CONFIGS,
+    ids=lambda c: "b{}-c{}-sense{}-fmap{}-paired{}".format(*map(int, c)),
+)
+def config(request):
+    """Batch, coils, SENSE, field map and paired batch configuration."""
+    return request.param
 
 
 @fixture(scope="module")
-@parametrize(backend=["cufinufft", "finufft", "gpunufft"])
-@parametrize(paired_batch_size=[0, 1, 3])
-@parametrize(
-    "n_batchs, n_coils, sense, field_map",
-    [
-        (1, 1, False, False),
-        (1, 4, True, False),
-        (1, 4, False, False),
-        (2, 4, True, False),
-        (2, 4, False, False),
-        (1, 4, True, True),
-        (2, 4, True, True),
-    ],
-)
-@parametrize_with_cases(
-    "kspace_loc, shape",
-    cases=[
-        CasesTrajectories.case_grid2D,
-        CasesTrajectories.case_nyquist_radial2D,
-        CasesTrajectories.case_nyquist_lowmem_radial3D,
-    ],
-)
-def operator(
-    request,
-    kspace_loc: NDArray,
-    shape: tuple[int, ...],
-    n_coils: int,
-    sense: bool,
-    field_map: bool,
-    n_batchs: int,
-    backend: str,
-    paired_batch_size: bool,
-):
+def operator(backend, trajectory, config):
     """Create NUFFT operator with autodiff capabilities."""
-    if not sense and paired_batch_size:
-        pytest.skip("Not relevant to test.")
-    if field_map and paired_batch_size:
-        pytest.skip("Not relevant to test.")
-    if sense:
-        smaps = 1j * np.random.rand(n_coils, *shape)
-        smaps += np.random.rand(n_coils, *shape)
-        smaps = smaps.astype(np.complex64)
-        smaps /= np.linalg.norm(smaps, axis=0)
-    else:
-        smaps = None
+    kspace_loc, shape = trajectory
+    n_batchs, n_coils, sense, field_map, paired_batch_size = config
+    smaps = random_smaps(n_coils, shape) if sense else None
     kspace_loc = kspace_loc.astype(np.float32)
     nufft = get_operator(
         backend_name=backend,
@@ -182,13 +190,9 @@ def _compare_grad(loss1, loss2, input, **kwargs):
     return grad1, grad2
 
 
-@pytest.mark.parametrize("interface", ["torch-gpu", "torch-cpu"])
-@pytest.mark.skipif(not TORCH_AVAILABLE, reason="Pytorch is not installed")
+@parametrize_array_interface("torch-gpu", "torch-cpu", argname="interface")
 def test_adjoint_and_grad(operator, interface):
     """Test the adjoint and gradient of the operator."""
-    if operator.backend == "finufft" and "gpu" in interface:
-        pytest.skip("GPU not supported for finufft backend")
-
     if "gpu" in interface:
         operator.samples = operator.samples.to("cuda")
         if operator._grad_wrt_field_map:
@@ -297,13 +301,9 @@ def compute_forward_batched(operator, ksp_data_ref, img_data):
     return ksp_data, ksp_data_ndft
 
 
-@pytest.mark.parametrize("interface", ["torch-gpu", "torch-cpu"])
-@pytest.mark.skipif(not TORCH_AVAILABLE, reason="Pytorch is not installed")
+@parametrize_array_interface("torch-gpu", "torch-cpu", argname="interface")
 def test_forward_and_grad(operator, interface):
     """Test the adjoint and gradient of the operator."""
-    if operator.backend == "finufft" and "gpu" in interface:
-        pytest.skip("GPU not supported for finufft backend")
-
     if "gpu" in interface:
         operator.samples = operator.samples.to("cuda")
         if operator._grad_wrt_field_map:

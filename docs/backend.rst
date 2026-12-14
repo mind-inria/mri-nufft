@@ -71,7 +71,8 @@ mlx-nufft
 
 mlx-nufft requires an Apple-silicon Mac. Install the optional backend with
 ``pip install "mri-nufft[mlx-nufft]"`` and select it with
-``get_operator("mlx-nufft")``.
+``get_operator("mlx-nufft")``. It supports autodiff with respect to the data
+and the trajectory.
 
 gpuNUFFT
 ~~~~~~~~

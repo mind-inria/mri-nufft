@@ -9,11 +9,12 @@ from __future__ import annotations
 import gc
 import logging
 from collections.abc import Callable
+from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
-from mrinufft._array_compat import get_array_module, with_numpy_cupy
+from mrinufft._array_compat import Array, ArrayT, get_array_module, with_numpy_cupy
 from mrinufft._utils import MethodRegister, _fill_doc
 from mrinufft.density.utils import flat_traj
 
@@ -79,8 +80,8 @@ crop : float, default 0.08
     value of 1 for ESPIRiT, the smallest eigenvalue and its ideal value
     of 0 for PISCO: x is considered outside the support (and masked out)
     when this gap exceeds `crop`.
-power_iter : int, default 30
-    Number of (batched) power iterations used to extract the min or max 
+power_iter : int, default 30 (10 for ESPIRiT)
+    Number of (batched) power iterations used to extract the min or max
     eigenvector of the local coil-covariance matrices.
 """,
     espirit_pisco_ref="""
@@ -135,7 +136,7 @@ def _cosine_window(distance_ratio, kind, xp):
 def _extract_kspace_center(
     kspace_data: NDArray,
     kspace_loc: NDArray,
-    threshold: float | NDArray | None = None,
+    threshold: float | tuple[float, ...] | NDArray | None = None,
     density: NDArray | None = None,
     window_fun: str | Callable[[NDArray], NDArray] = "ellipse",
 ) -> tuple[NDArray, NDArray, NDArray | None]:
@@ -205,7 +206,11 @@ def _extract_kspace_center(
         else:
             if window_fun in ["hann", "hanning", "hamming"]:
                 radius = xp.linalg.norm(kspace_loc, axis=1)
-                window = _cosine_window(radius / threshold[0], window_fun, xp)
+                window = xp.where(
+                    radius <= threshold[0],
+                    _cosine_window(radius / threshold[0], window_fun, xp),
+                    0,
+                )
             elif window_fun == "ellipse":
                 window = xp.sum(kspace_loc**2 / xp.asarray(threshold) ** 2, axis=1) <= 1
             else:
@@ -217,9 +222,24 @@ def _extract_kspace_center(
         return data_thresholded, kspace_loc, density
 
 
-register_smaps = MethodRegister("smaps", docstring_subs=_smap_docs)
+class SmapsMethod(Protocol):
+    """Signature shared by the sensitivity maps estimation methods."""
 
-get_smaps: Callable[[str], Callable[..., NDArray]] = register_smaps.make_getter()
+    def __call__(
+        self,
+        traj: Array,
+        shape: tuple[int, ...],
+        kspace_data: ArrayT,
+        backend: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> ArrayT:
+        """Estimate the sensitivity maps from ``kspace_data``."""
+        ...
+
+
+register_smaps = MethodRegister[SmapsMethod]("smaps", docstring_subs=_smap_docs)
+get_smaps = register_smaps.make_getter()
 
 
 def _crop_or_pad(arr, target_shape, mode="constant", constant_values=0):
@@ -473,18 +493,53 @@ def _kernel_mask(kernel_width, kernel_shape, xp):
     return sum((g / (k / 2)) ** 2 for g, k in zip(grid, kernel_width)) <= 1
 
 
-def _chc_via_fft(calib, kernel_width, mask):
-    """Compute C^H C (Eq. 6) without ever forming C, via Lobos et al. Sec. IV-A.
+def _calibration_windows(calib_width, kernel_width, mask):
+    """Calibration-block windows seen by each kernel tap over the valid rows.
 
-    Precomputes zero-padded FFTs of the calibration data for each coil (Q
-    FFTs) and forms every pairwise cross-correlation r_pq[n] via Q^2 inverse
-    FFTs (Eq. 13); entries of C^H C are then read off by gathering, for
-    every pair of kernel-support positions, the correlation value at their
-    spatial difference. This neglects the "extraction of P valid rows"
-    masking step of Eq. 13 (following Ongie & Jacob [28]), which is a minor
-    approximation in the regime P >> |Lambda| that PISCO targets; the
-    O(P (Q|Lambda|)^2) direct computation of C^H C via matrix
-    multiplication is replaced here by O(Q^2 N log N + Q^2 |Lambda|^2).
+    Parameters
+    ----------
+    calib_width : tuple of int
+        Spatial shape of the calibration block.
+    kernel_width : tuple of int
+        Side length of the kernel support Lambda along each dimension.
+    mask : NDArray of bool, or None
+        Kernel support mask, as returned by `_kernel_mask`. ``None`` keeps
+        the full rectangular support.
+
+    Returns
+    -------
+    windows : list of tuple of slice
+        One window per tap of the support, in C order (as the `idx` of
+        `_gram_via_projector`): ``calib[coil][windows[m]]`` holds
+        ``calib[coil][row + tap_m]`` for every valid row of C.
+    n_rows : int
+        Number of valid rows P of C (kernel positions fully inside the
+        calibration block).
+    """
+    valid = tuple(cw - kw + 1 for cw, kw in zip(calib_width, kernel_width))
+    if min(valid) < 1:
+        raise ValueError(
+            f"Calibration region {tuple(calib_width)} is smaller than the "
+            f"kernel {tuple(kernel_width)}."
+        )
+    support = np.ones(kernel_width, dtype=bool)
+    if mask is not None:
+        support = np.asarray(mask.get() if hasattr(mask, "get") else mask)
+    windows = [
+        tuple(slice(t, t + v) for t, v in zip(tap, valid))
+        for tap in np.argwhere(support)
+    ]
+    return windows, int(np.prod(valid))
+
+
+def _chc_exact(calib, kernel_width, mask):
+    """Compute C^H C (Eq. 6) exactly, from the valid rows of C only.
+
+    Builds the calibration matrix C explicitly: one row per kernel position
+    fully inside the calibration block (the "P valid rows" of Lobos et al.,
+    Eq. 13), as required for both ESPIRiT and PISCO. No row overlaps the
+    zero-padded border, whose truncated patches raise the noise floor of the
+    singular values and add spurious vectors to the selected subspace.
 
     Parameters
     ----------
@@ -494,40 +549,86 @@ def _chc_via_fft(calib, kernel_width, mask):
         Side length of the kernel support Lambda along each dimension.
     mask : NDArray of bool, or None
         Boolean mask of shape `kernel_width` selecting a non-rectangular
-        (e.g. ellipsoidal) support, as returned by `_kernel_mask`. ``None``
-        keeps the full rectangular support.
+        support, as returned by `_kernel_mask`. ``None`` keeps the full
+        rectangular support.
 
     Returns
     -------
     ChC : NDArray
         The Hermitian matrix C^H C, shape
-        ``(n_coils * patch_size, n_coils * patch_size)``.
+        ``(n_coils * patch_size, n_coils * patch_size)``, with the same
+        coil-major layout and tap order.
     patch_size : int
-        Number of kernel entries kept per coil (``prod(kernel_width)`` if
-        `mask` is None, ``mask.sum()`` otherwise).
+        Number of kernel entries kept per coil.
+    """
+    xp = get_array_module(calib)
+    windows, n_rows = _calibration_windows(calib.shape[1:], kernel_width, mask)
+    # A = C^T: A[(coil, tap), row] = calib[coil][row + tap]
+    A = xp.stack([calib[(slice(None),) + w] for w in windows], axis=1)
+    A = A.reshape(-1, n_rows)
+    return xp.conj(A) @ A.T, len(windows)
+
+
+def _chc_exact_gpu(calib, kernel_width, mask, max_bytes=2**26):
+    """Compute the same C^H C as `_chc_exact`, by blocks of coils.
+
+    `_chc_exact` holds C and its conjugate (2 N P entries, for N =
+    ``n_coils * patch_size`` and P valid rows) on top of the N^2 result.
+    Here C^H C is filled one (coil group i, coil group j >= i) block at a
+    time, and the blocks below the diagonal are mirrored from the ones above
+    (C^H C is Hermitian): only a few coil groups of C are held at once, and
+    the flops are halved. The smaller matrix products pay off on GPU but are
+    slower than a single product on CPU, hence its use for CuPy arrays only.
+
+    Parameters
+    ----------
+    calib : NDArray
+        Calibration k-space block, shape ``(n_coils, *calib_width)``.
+    kernel_width : tuple of int
+        Side length of the kernel support Lambda along each dimension.
+    mask : NDArray of bool, or None
+        Boolean mask of shape `kernel_width` selecting a non-rectangular
+        support, as returned by `_kernel_mask`. ``None`` keeps the full
+        rectangular support.
+    max_bytes : int, optional
+        Memory budget of the rows of C for one coil group, which sets the
+        number of coils per group (at least one). By default 64 MiB.
+
+    Returns
+    -------
+    ChC : NDArray
+        The Hermitian matrix C^H C, shape
+        ``(n_coils * patch_size, n_coils * patch_size)``, with the same
+        layout as `_chc_exact`.
+    patch_size : int
+        Number of kernel entries kept per coil.
     """
     xp = get_array_module(calib)
     n_coils = calib.shape[0]
-    calib_width = calib.shape[1:]
-    ndim = len(calib_width)
+    windows, n_rows = _calibration_windows(calib.shape[1:], kernel_width, mask)
+    patch_size = len(windows)
 
-    pad_shape = tuple(cw + kw - 1 for cw, kw in zip(calib_width, kernel_width))
-    S = xp.fft.fftn(calib, s=pad_shape, axes=range(1, ndim + 1))
-    corr = xp.fft.ifftn(
-        xp.conj(S)[:, None, ...] * S[None, :, ...], axes=range(2, ndim + 2)
-    )  # corr[p, q, n] = sum_k conj(calib_p[k]) calib_q[k + n]
+    def coil_rows(c0, c1):
+        """Rows of C^T for coils ``[c0, c1)``, shape ``((c1 - c0) * patch_size, P)``."""
+        A = xp.stack([calib[(slice(c0, c1),) + w] for w in windows], axis=1)
+        return A.reshape(-1, n_rows)
 
-    grid = xp.meshgrid(*[xp.arange(k) for k in kernel_width], indexing="ij")
-    idx = xp.stack(grid, axis=-1)
-    idx = idx[mask] if mask is not None else idx.reshape(-1, ndim)
-    patch_size = idx.shape[0]
-
-    diff = (idx[None, :, :] - idx[:, None, :]) % xp.asarray(pad_shape)
-    gather = tuple(diff[..., d] for d in range(ndim))
-    block = corr[(slice(None), slice(None)) + gather]  # (p, q, s, t)
-    ChC = block.transpose(0, 2, 1, 3).reshape(
-        n_coils * patch_size, n_coils * patch_size
-    )
+    group = max_bytes // (patch_size * n_rows * calib.itemsize)
+    group = int(min(max(group, 1), n_coils))
+    n = n_coils * patch_size
+    ChC = xp.empty((n, n), dtype=calib.dtype)
+    for i0 in range(0, n_coils, group):
+        i1 = min(i0 + group, n_coils)
+        A_i = coil_rows(i0, i1)
+        A_i_conj = xp.conj(A_i)
+        rows = slice(i0 * patch_size, i1 * patch_size)
+        for j0 in range(i0, n_coils, group):
+            j1 = min(j0 + group, n_coils)
+            cols = slice(j0 * patch_size, j1 * patch_size)
+            block = A_i_conj @ (A_i if j0 == i0 else coil_rows(j0, j1)).T
+            ChC[rows, cols] = block
+            if j0 != i0:
+                ChC[cols, rows] = xp.conj(block.T)
     return ChC, patch_size
 
 
@@ -576,14 +677,17 @@ def _scatter_add(xp, W, pos, spatial):
     real = xp.bincount(
         combined, weights=xp.real(flat_W).reshape(-1), minlength=total_bins
     )
-    if xp.iscomplexobj(W):
-        imag = xp.bincount(
-            combined, weights=xp.imag(flat_W).reshape(-1), minlength=total_bins
-        )
-        result = real + 1j * imag
-    else:
-        result = real
-    return result.reshape(n_coils, n_coils, *spatial).astype(W.dtype)
+    if not xp.iscomplexobj(W):
+        return real.reshape(n_coils, n_coils, *spatial).astype(W.dtype)
+    # `bincount` always accumulates in float64: fill a `W.dtype` result one
+    # part at a time instead of forming `real + 1j * imag` in complex128.
+    result = xp.empty(total_bins, dtype=W.dtype)
+    result.real = real
+    del real
+    result.imag = xp.bincount(
+        combined, weights=xp.imag(flat_W).reshape(-1), minlength=total_bins
+    )
+    return result.reshape(n_coils, n_coils, *spatial)
 
 
 def _gram_via_projector(U, kernel_width, mask, target_shape, dtype):
@@ -642,7 +746,9 @@ def _gram_via_projector(U, kernel_width, mask, target_shape, dtype):
 
     full = _scatter_add(xp, W, pos, spatial)
 
-    img = ifft(full, dims=ndim) / xp.sqrt(float(np.prod(spatial)))
+    # A Python float keeps `full`'s precision; a NumPy/CuPy float64 scalar
+    # would promote it to complex128.
+    img = ifft(full, dims=ndim) / float(np.sqrt(np.prod(spatial)))
     # Cast to `dtype` with an explicit C order: `img` (from ifft) already
     # isn't contiguous in a way that matches its declared (n_coils, n_coils,
     # *spatial) shape, and this astype copies regardless, so forcing the
@@ -701,7 +807,7 @@ def _gaussian_window(n, xp, std_frac=0.4):
     return xp.exp(-0.5 * (x / std) ** 2)
 
 
-def _outer_window(window_1d, shape, xp):
+def _outer_window(window_1d, shape, xp, dtype):
     """N-D separable apodization window of the given `shape` from `window_1d`.
 
     Parameters
@@ -712,6 +818,10 @@ def _outer_window(window_1d, shape, xp):
         Shape of the N-D window to build, one length per axis.
     xp : module
         Array module (``numpy`` or ``cupy``) to compute with.
+    dtype : numpy.dtype
+        Real dtype of the returned window, matching the precision of the
+        array it weights (the 1D windows are computed in float64, which
+        would otherwise promote complex64 data to complex128).
 
     Returns
     -------
@@ -722,7 +832,7 @@ def _outer_window(window_1d, shape, xp):
     win = window_1d(shape[0], xp)
     for n in shape[1:]:
         win = xp.multiply.outer(win, window_1d(n, xp))
-    return win
+    return win.astype(dtype, copy=False)
 
 
 def _fft_interpolate(arr, out_shape, xp, window=False, complex_output=False):
@@ -769,7 +879,7 @@ def _fft_interpolate(arr, out_shape, xp, window=False, complex_output=False):
         xp.fft.fftn(arr.astype(complex_dtype), axes=axes, norm="ortho"), axes=axes
     )
     if window:
-        k = k * _outer_window(_hamming_window, in_shape, xp)
+        k = k * _outer_window(_hamming_window, in_shape, xp, k.real.dtype)
     k = _crop_or_pad(k, arr.shape[:-ndim] + out_shape)
     out = xp.fft.ifftn(xp.fft.ifftshift(k, axes=axes), axes=axes, norm="ortho")
     scale = float(np.sqrt(np.prod(out_shape) / np.prod(in_shape)))
@@ -802,7 +912,9 @@ def _low_res_calib_image(calib, target_shape, xp):
         ``(n_coils, *target_shape)``.
     """
     ndim = len(target_shape)
-    windowed = calib * _outer_window(_gaussian_window, calib.shape[-ndim:], xp)
+    windowed = calib * _outer_window(
+        _gaussian_window, calib.shape[-ndim:], xp, calib.real.dtype
+    )
     padded = _crop_or_pad(windowed, calib.shape[:-ndim] + target_shape)
     return ifft(padded, dims=ndim)
 
@@ -826,6 +938,7 @@ def _batched_power_iteration(
     n_iter: int = 30,
     mode: str = "max",
     seed: int = 0,
+    v0: NDArray | None = None,
 ) -> tuple[NDArray, NDArray]:
     """Batched power iteration for an extreme eigenpair of Hermitian PSD matrices.
 
@@ -845,6 +958,9 @@ def _batched_power_iteration(
         Which eigenpair to extract. By default "max".
     seed : int, optional
         Seed for the (shared, across batch locations) random initial vector.
+    v0 : NDArray, optional
+        Initial vectors, shape ``(n_coils, ...)``. Each vector is normalized;
+        zero vectors fall back to the shared random initial vector.
 
     Returns
     -------
@@ -880,16 +996,17 @@ def _batched_power_iteration(
         raise ValueError(f"Unknown mode: {mode!r}")
 
     rng = np.random.default_rng(seed)
-    v0 = rng.standard_normal(n_coils) + 1j * rng.standard_normal(n_coils)
-    v0 = (v0 / np.linalg.norm(v0)).astype(G.dtype)
-    # Coil axis kept leading (rather than trailing, as a plain batched
-    # matmul convention would have it) so that the eigenvector this
-    # function returns already has the same axis order as the `Smaps`
-    # array callers ultimately return -- no reordering, and hence no
-    # C/F-contiguity-breaking transpose, needed afterwards.
-    v = xp.broadcast_to(
-        xp.asarray(v0).reshape(n_coils, *batch_ones), (n_coils, *batch_shape)
-    ).copy()
+    random_v = rng.standard_normal(n_coils) + 1j * rng.standard_normal(n_coils)
+    random_v = (random_v / np.linalg.norm(random_v)).astype(G.dtype)
+    random_v = xp.broadcast_to(
+        xp.asarray(random_v).reshape(n_coils, *batch_ones), (n_coils, *batch_shape)
+    )
+    if v0 is None:
+        v = random_v.copy()
+    else:
+        v0 = xp.asarray(v0, dtype=G.dtype)
+        norm = xp.linalg.norm(v0, axis=0, keepdims=True)
+        v = xp.where(norm == 0, random_v, v0 / xp.where(norm == 0, 1, norm))
 
     for _ in range(n_iter):
         v = xp.einsum("ij...,j...->i...", op, v)
@@ -912,15 +1029,16 @@ def _subspace_gram_eig(
     thresh,
     power_iter,
     mode,
+    v0=None,
 ):
-    """Calibration matrix -> Gram matrix -> extreme eigenpair pipeline.
+    """Exact calibration Gram matrix -> extreme eigenpair pipeline.
 
     Shared by ESPIRiT (``mode="max"``, signal subspace) and PISCO
-    (``mode="min"``, nullspace). Builds the calibration matrix's Gram
-    matrix C^H C (Eq. 6, via the FFT-based approximation of Sec. IV-A),
-    selects its `mode`-appropriate subspace at the (normalized) singular
-    value threshold `thresh` (kept above `thresh` for "max"/signal, below
-    for "min"/nullspace), evaluates the local coil-covariance matrix
+    (``mode="min"``, nullspace). Builds the calibration matrix's exact Gram
+    matrix C^H C from valid rows, selects its `mode`-appropriate subspace at
+    the (normalized) singular-value threshold `thresh` (kept above `thresh`
+    for "max"/signal, below for "min"/nullspace), evaluates the local
+    coil-covariance matrix
     G(x)/A(x)^H A(x) at every voxel via PISCO's W-matrix FFT trick
     (Eq. 14-16), and extracts its extreme eigenpair via power iteration
     (Sec. IV-E).
@@ -947,6 +1065,12 @@ def _subspace_gram_eig(
     mode : {"max", "min"}
         Which eigenpair/subspace to extract: "max" for ESPIRiT's signal
         subspace, "min" for PISCO's nullspace.
+    v0 : NDArray, optional
+        Initial vectors of the power iteration, shape
+        ``(n_coils, *target_shape)``. The low-resolution calibration image
+        by default: both ESPIRiT's largest and PISCO's smallest eigenvector
+        are proportional to the coil sensitivities, which this image
+        approximates.
 
     Returns
     -------
@@ -963,7 +1087,8 @@ def _subspace_gram_eig(
     calib = _crop_or_pad(kspace, (n_coils, *calib_width))
     logger.debug("subspace_gram_eig: calibration block shape=%s", calib.shape)
 
-    ChC, patch_size = _chc_via_fft(calib, kernel_size, mask)
+    chc_fn = _chc_exact if xp is np else _chc_exact_gpu
+    ChC, patch_size = chc_fn(calib, kernel_size, mask)
     logger.debug(
         "subspace_gram_eig: C^H C shape=%s (patch_size=%d)", ChC.shape, patch_size
     )
@@ -993,7 +1118,9 @@ def _subspace_gram_eig(
     G *= np.prod(target_shape) / patch_size
     logger.debug("subspace_gram_eig: local Gram matrices computed, shape=%s", G.shape)
 
-    eig, Smaps = _batched_power_iteration(G, n_iter=power_iter, mode=mode)
+    if v0 is None:
+        v0 = _low_res_calib_image(calib, target_shape, xp)
+    eig, Smaps = _batched_power_iteration(G, n_iter=power_iter, mode=mode, v0=v0)
     Smaps = Smaps * xp.conj(Smaps[0] / xp.abs(Smaps[0]))
     logger.debug(
         "subspace_gram_eig: power iteration done (n_iter=%d), eig range=[%.4g, %.4g]",
@@ -1028,9 +1155,10 @@ def _decim_and_interpolate(xp, shape, decim, calib_width, compute_fn, kspace, n_
     calib_width : tuple of int
         Calibration region width along each dimension; the decimated grid
         is never made smaller than this.
-    compute_fn : Callable[[NDArray, tuple[int, ...]], tuple[NDArray, NDArray, NDArray]]
+    compute_fn : Callable
         Function estimating `(Smaps, eig, calib)` on a given kspace and its
-        spatial shape, as described above.
+        spatial shape, optionally using the low-resolution calibration image
+        as a warm start.
     kspace : NDArray
         Full-resolution k-space data, shape ``(n_coils, *shape)``.
     n_coils : int
@@ -1063,10 +1191,13 @@ def _decim_and_interpolate(xp, shape, decim, calib_width, compute_fn, kspace, n_
             decim_shape,
         )
 
-    Smaps, eig, calib = compute_fn(kspace, decim_shape)
+    low_res_img = None
+    if decim > 1:
+        calib = _crop_or_pad(kspace, (n_coils, *calib_width))
+        low_res_img = _low_res_calib_image(calib, decim_shape, xp)
+    Smaps, eig, calib = compute_fn(kspace, decim_shape, low_res_img)
 
     if decim > 1:
-        low_res_img = _low_res_calib_image(calib, decim_shape, xp)
         num = xp.sum(xp.conj(Smaps) * low_res_img, axis=0)
         den = xp.sum(xp.abs(Smaps) ** 2, axis=0)
         cim = num / xp.where(den == 0, 1, den)
@@ -1096,7 +1227,7 @@ def espirit(
     thresh: float = 0.05,
     crop: float = 0.08,
     decim: int = 1,
-    power_iter: int = 30,
+    power_iter: int = 10,
 ) -> NDArray:
     """ESPIRIT algorithm on non-Cartesian data.
 
@@ -1126,7 +1257,7 @@ def espirit(
 @_fill_doc(_smap_docs)
 @with_numpy_cupy
 def cartesian_espirit(
-    kspace: NDArray,
+    kspace: ArrayT,
     shape: tuple[int, ...],
     calib_width: int | tuple[int, ...] = 24,
     kernel_size: int | tuple[int, ...] = 7,
@@ -1134,8 +1265,8 @@ def cartesian_espirit(
     thresh: float = 0.05,
     crop: float = 0.08,
     decim: int = 1,
-    power_iter: int = 30,
-) -> NDArray:
+    power_iter: int = 10,
+) -> ArrayT:
     """ESPIRIT algorithm on Cartesian data.
 
     Parameters
@@ -1165,7 +1296,7 @@ def cartesian_espirit(
     # from these signal-space kernels and takes its *largest* eigenvector,
     # shown in Eq. (12) to be algebraically equivalent to the
     # nullspace-based approach.
-    def compute(kspace, target_shape):
+    def compute(kspace, target_shape, low_res_img=None):
         return _subspace_gram_eig(
             kspace,
             target_shape,
@@ -1176,11 +1307,18 @@ def cartesian_espirit(
             thresh,
             power_iter,
             mode="max",
+            v0=low_res_img,
         )
 
     Smaps, max_eig = _decim_and_interpolate(
         xp, shape, decim, calib_width, compute, kspace, n_coils
     )
+    if decim > 1:
+        # ESPIRiT maps are unit-norm eigenvectors at every voxel: the
+        # (windowed, periodic) interpolation preserves the relative coil
+        # pattern but not this norm, which would shade the reconstructions.
+        rss = xp.linalg.norm(Smaps, axis=0, keepdims=True)
+        Smaps = Smaps / xp.where(rss == 0, 1, rss)
     # `crop` measures the gap to the *ideal* extreme eigenvalue
     # so that the two functions share the same default:
     # x is outside the image support when that gap exceeds `crop`.
@@ -1242,7 +1380,7 @@ def pisco(
 @_fill_doc(_smap_docs)
 @with_numpy_cupy
 def cartesian_pisco(
-    kspace: NDArray,
+    kspace: ArrayT,
     shape: tuple[int, ...],
     calib_width: int | tuple[int, ...] = 24,
     kernel_size: int | tuple[int, ...] = 7,
@@ -1251,7 +1389,7 @@ def cartesian_pisco(
     crop: float = 0.08,
     decim: int = 1,
     power_iter: int = 30,
-) -> NDArray:
+) -> ArrayT:
     """PISCO algorithm on Cartesian data.
 
     Nullspace-based estimation of sensitivity maps: nullspace vectors of a
@@ -1291,7 +1429,7 @@ def cartesian_pisco(
     # (Eq. 15-16). Sensitivity map c(x) at each voxel x = approximate
     # nullspace vector of H(x), i.e. eigenvector of the smallest eigenvalue
     # of G(x) (Eq. 9-11).
-    def compute(kspace, target_shape):
+    def compute(kspace, target_shape, low_res_img=None):
         Smaps, min_eig, calib = _subspace_gram_eig(
             kspace,
             target_shape,
@@ -1302,6 +1440,7 @@ def cartesian_pisco(
             thresh,
             power_iter,
             mode="min",
+            v0=low_res_img,
         )
         den = xp.sqrt(xp.sum(xp.abs(Smaps) ** 2, axis=0))
         den = xp.where(den == 0, 1, den)
@@ -1325,11 +1464,11 @@ def cartesian_pisco(
 
 @with_numpy_cupy
 def coil_compression(
-    kspace_data: NDArray,
+    kspace_data: ArrayT,
     K: int | float,
-    traj: NDArray | None = None,
+    traj: ArrayT | None = None,
     krad_thresh: float | None = None,
-) -> tuple[NDArray, NDArray]:
+) -> tuple[ArrayT, ArrayT]:
     """
     Coil compression using principal component analysis on k-space data.
 

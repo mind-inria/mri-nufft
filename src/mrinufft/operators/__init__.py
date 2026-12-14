@@ -20,6 +20,8 @@ import importlib
 import pkgutil
 import pathlib
 
+from mrinufft._array_compat import AUTOGRAD_AVAILABLE, DEEPINV_AVAILABLE
+
 from .base import (
     FourierOperatorBase,
     get_operator,
@@ -58,21 +60,13 @@ for v in FourierOperatorBase.interfaces.values():
     __all__.append(v[1].__name__)  # add the interface to the __all__ list
     globals()[v[1].__name__] = v[1]  # add the interface to the module namespace
 
-# Autodiff helpers live in `.autodiff`, which imports torch + deepinv at module
-# scope. Expose them lazily so importing `operators` (e.g. via `get_operator`)
-# does not drag in those heavy deps; they load only on first access.
-from mrinufft._array_compat import AUTOGRAD_AVAILABLE, DEEPINV_AVAILABLE
+# Expose optional Torch and DeepInverse helpers lazily.
+_AUTODIFF_HELPERS = ("kspace_as_real", "kspace_as_cpx", "image_as_real", "image_as_cpx")
 
-_AUTODIFF_HELPERS = (
-    "kspace_as_real",
-    "kspace_as_cpx",
-    "image_as_real",
-    "image_as_cpx",
-    "DeepInvPhyNufft",
-)
-
-if AUTOGRAD_AVAILABLE and DEEPINV_AVAILABLE:
+if AUTOGRAD_AVAILABLE:
     __all__ += list(_AUTODIFF_HELPERS)
+if DEEPINV_AVAILABLE:
+    __all__.append("DeepInvPhyNufft")
 
 
 def __getattr__(name):
@@ -81,4 +75,8 @@ def __getattr__(name):
         from . import autodiff
 
         return getattr(autodiff, name)
+    if name == "DeepInvPhyNufft":
+        from .outerfaces import DeepInvPhyNufft
+
+        return DeepInvPhyNufft
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
