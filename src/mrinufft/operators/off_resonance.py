@@ -232,15 +232,15 @@ class MRIFourierCorrected(FourierOperatorBase):
         return self._fourier_op.n_samples
 
     @property
-    def samples(self) -> NDArray:
+    def samples(self) -> Array:
         """Sample locations of the underlying operator."""
         return self._fourier_op.samples
 
     @samples.setter
-    def samples(self, new_samples: NDArray) -> None:
+    def samples(self, new_samples: Array) -> None:
         self.update_samples(new_samples)
 
-    def update_samples(self, new_samples: NDArray, *, unsafe: bool = False) -> None:
+    def update_samples(self, new_samples: Array, *, unsafe: bool = False) -> None:
         """Update the sample locations of the underlying operator.
 
         The interpolators depend on the readout time and the field map only, so
