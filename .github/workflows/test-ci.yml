@@ -83,7 +83,7 @@ jobs:
           path: coverage_${{ matrix.backend }}
 
   test-mlx-nufft:
-    runs-on: macOS
+    runs-on: macos-15
     needs: get-commit-message
     permissions:
       contents: read
