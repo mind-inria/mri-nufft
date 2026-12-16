@@ -171,6 +171,8 @@ def project_trajectory(
     TE_pos: float | None = -1,
     linear_projector: Callable | None = None,
     verbose: int = 1,
+    start_grad: NDArray | float = 0,
+    end_grad: NDArray | float = 0,
 ) -> NDArray:
     """
     Projects the trajectory onto hardware constraint set.
@@ -189,6 +191,8 @@ def project_trajectory(
         limits. Defaults to 0.99 (i.e., 1% margin).
     max_iter: int
         The maximum number of iterations for the projection algorithm. Defaults to 1000.
+        The result is approximate; difficult trajectories may require more iterations
+        to satisfy the hardware limits.
     TE_pos: float | None | -1
         Specifies the constrained position of the k-space center in the
         trajectory. If a float is provided, it should be in the range [0, 1] and
@@ -204,6 +208,10 @@ def project_trajectory(
     verbose: int, optional
         The verbosity level. If 0, no progress bar is shown. If 1, a progress bar is
         displayed. If 2 we show the iteration level cost function.
+    start_grad, end_grad: NDArray or float, optional
+        Gradients immediately before and after each shot, in T/m. A vector of shape
+        (Nd,) is shared by all shots; an array of shape (Nc, Nd) specifies each shot.
+        Both default to zero. The transitions to these gradients obey the slew limit.
 
     Returns
     -------
@@ -230,8 +238,14 @@ def project_trajectory(
         trajectory = trajectory[None]
     xp = get_array_module(trajectory)
     Nc, Ns, Nd = trajectory.shape
-    c1 = 1 / 2
-    c2 = 1 / 4
+    if Ns < 2:
+        raise ValueError("trajectory must contain at least two samples per shot")
+    start_grad = xp.broadcast_to(
+        xp.asarray(start_grad, dtype=trajectory.dtype), (Nc, Nd)
+    )
+    end_grad = xp.broadcast_to(xp.asarray(end_grad, dtype=trajectory.dtype), (Nc, Nd))
+    c1 = 1 / 8  # Weight of the first derivative, reduced to improve convergence.
+    c2 = 1 / 4  # Weight of the second derivative.
     D1 = FirstDerivative(
         (Nc, Ns, Nd),
         axis=1,
@@ -240,26 +254,39 @@ def project_trajectory(
         edge=True,
         dtype=trajectory.dtype,
     )
-    # Define the weighted first and second derivative operators
-    M = pylops.VStack([c1 * D1, c2 * D1 * D1], dtype=trajectory.dtype)
-    lipchitz_constant = 2  #  (2 * c1) ** 2 + (4 * c2) ** 2
-    maxstep = (
-        safety_factor
-        * acq.gamma
-        * acq.raster_time
-        / xp.asarray(acq.kmax[:Nd], dtype=trajectory.dtype)
-        / 2
+    kmax = xp.asarray(acq.kmax[:Nd], dtype=trajectory.dtype)
+    kmax_scale = xp.max(kmax)
+    D1 = D1 * pylops.Diagonal(
+        kmax / kmax_scale, dims=(Nc, Ns, Nd), axis=2, dtype=trajectory.dtype
     )
+    derivative = FirstDerivative(
+        (Nc, Ns, Nd), axis=1, kind="backward", dtype=trajectory.dtype
+    )
+    last = pylops.Restriction((Nc, Ns, Nd), [Ns - 1], axis=1, dtype=trajectory.dtype)
+    # The extra row is the transition from the last trajectory gradient to end_grad.
+    D2 = pylops.VStack([derivative * D1, -last * D1], dtype=trajectory.dtype)
+    M = pylops.VStack([c1 * D1, c2 * D2], dtype=trajectory.dtype)
+    lipchitz_constant = (2 * c1) ** 2 + (4 * c2) ** 2
+    maxstep = safety_factor * acq.gamma * acq.raster_time * acq.norm_factor / kmax_scale
     prox_grad = _GroupL2SoftThresholding((Nc, Ns, Nd), c1 * maxstep * acq.gmax)
     prox_slew = _GroupL2SoftThresholding(
-        (Nc, Ns, Nd), c2 * maxstep * acq.smax * acq.raster_time
+        (Nc * (Ns + 1), Nd), c2 * maxstep * acq.smax * acq.raster_time
     )
-    # pyproximal annotates VStack(ops) as LinearOperators instead of ProxOperators.
     prox = pyproximal.VStack(
         [prox_grad, prox_slew],  # ty: ignore[invalid-argument-type]
-        nn=[Nc * Ns * Nd] * 2,
+        nn=[Nc * Ns * Nd, Nc * (Ns + 1) * Nd],
     )
-
+    # Add the fixed boundary gradients to the first and last slew differences.
+    offset_slew = xp.zeros((Nc, Ns, Nd), dtype=trajectory.dtype)
+    grad_scale = acq.gamma * acq.raster_time * acq.norm_factor / kmax_scale
+    offset_slew[:, 1, :] = -start_grad * grad_scale
+    offset = xp.concatenate(
+        (
+            xp.zeros(Nc * Ns * Nd, dtype=trajectory.dtype),
+            c2 * offset_slew.flatten(),
+            c2 * (end_grad * grad_scale).flatten(),
+        )
+    )
     if TE_pos == -1:
         # detect the position of the original k-space center and
         # set the constraint accordingly
@@ -277,6 +304,7 @@ def project_trajectory(
         initial_trajectory=trajectory,
         kinetic_op=M,
         linear_projector=linear_projector_,
+        offset=offset,
     )
     progressbar = _progressbar(verbose == 1, max_iter)
     q_star = pyproximal.optimization.primal.ProximalGradient(
