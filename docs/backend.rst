@@ -129,14 +129,18 @@ from source instead of using binary wheels:
 GROG
 ~~~~
 
-The GROG backend wraps PyGROG's geometric sparse Fourier operator. It does not
-apply calibration-derived GRAPPA interpolation; that separate PyGROG gridding
-path is intended for data-driven gridding workflows. Install the backend with
-``pip install "mri-nufft[grog]"``:
+Unlike a classical NUFFT, which evaluates the Fourier transform at each
+requested trajectory location, PyGROG's geometric GROG backend maps each
+trajectory point to nearby Cartesian grid locations and applies a Cartesian
+FFT. Its output therefore contains neighbor-expanded grid coefficients rather
+than Fourier samples at the original locations; it is a distinct gridding
+approximation, not a drop-in NUFFT replacement. This interface does not apply
+calibration-derived GRAPPA interpolation, which is a separate PyGROG workflow.
+Install the backend with ``pip install "mri-nufft[grog]"``:
 
 .. code-block:: python
 
-    nufft = get_operator("grog")(
+    grog = get_operator("grog")(
         samples,
         shape,
         n_coils=1,

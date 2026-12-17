@@ -1,14 +1,24 @@
 """MRI-NUFFT interface for the GROG gridding backend."""
 
-import numpy as np
+from collections.abc import Callable
+from typing import Any
 
-from mrinufft._array_compat import _array_to_numpy, _module_available, with_torch
+import numpy as np
+from numpy.typing import NDArray
+
+from mrinufft._array_compat import (
+    Array,
+    ArrayT,
+    _array_to_numpy,
+    _module_available,
+    with_torch,
+)
 from mrinufft._utils import _fill_doc, proper_trajectory
 from mrinufft.operators.base import FourierOperatorBase
 
 GROG_AVAILABLE = _module_available("pygrog")
 
-_GROG_DOCS = {
+_GROG_DOCS: dict[str, str] = {
     "density": "Additional density compensation weights.",
     "n_coils": "Number of coils. Default is 1.",
     "n_batchs": "Number of batches. Default is 1.",
@@ -53,23 +63,20 @@ class MRIGrog(FourierOperatorBase):
 
     def __init__(
         self,
-        samples,
-        shape,
-        density=False,
-        n_coils=1,
-        n_batchs=1,
-        smaps=None,
-        oversamp=2,
-        kernel_width=2,
-        kernel_shape="circle",
-        device=None,
-        time_map=None,
-        squeeze_dims=True,
-    ):
+        samples: Array,
+        shape: tuple[int, ...],
+        density: Array | bool | None = False,
+        n_coils: int = 1,
+        n_batchs: int = 1,
+        smaps: Array | str | dict[str, Any] | Callable[..., NDArray] | None = None,
+        oversamp: float = 2,
+        kernel_width: int = 2,
+        kernel_shape: str = "circle",
+        device: str | None = None,
+        time_map: Array | None = None,
+        squeeze_dims: bool = True,
+    ) -> None:
         super().__init__()
-
-        from pygrog.calib import GrogInterpolator
-        from pygrog.operator import SparseFFT
 
         self.shape = tuple(shape)
         if len(self.shape) not in (2, 3):
@@ -100,7 +107,6 @@ class MRIGrog(FourierOperatorBase):
             smaps = np.asarray(_array_to_numpy(smaps), dtype=np.complex64)
         self.compute_smaps(smaps)
 
-        self._grog_interpolator_class = GrogInterpolator
         time_map = None if time_map is None else np.asarray(_array_to_numpy(time_map))
         if time_map is not None:
             time_map = time_map.reshape(-1)
@@ -112,24 +118,30 @@ class MRIGrog(FourierOperatorBase):
             "kernel_shape": kernel_shape,
             "time_map": time_map,
         }
-        self._sparse_fft_class = SparseFFT
         self.device = device
         self._build_operator()
 
-    def _build_operator(self):
+    def _build_operator(self) -> None:
         """Create the GROG plan and its sparse FFT operator."""
-        coords = proper_trajectory(self.samples, normalize="unit") * np.asarray(
-            self.shape, dtype=self.samples.dtype
+        from pygrog.calib import GrogInterpolator
+        from pygrog.operator import SparseFFT
+
+        coords = (
+            self.samples
+            * np.asarray(self.shape, dtype=self.samples.dtype)
+            / (2 * np.pi)
         )
-        self.grog = self._grog_interpolator_class(
-            self.shape, coords, **self._grog_options
-        )
-        self.raw_op = self._sparse_fft_class(
+        self.grog = GrogInterpolator(self.shape, coords, **self._grog_options)
+        self.raw_op = SparseFFT(
             plan=self.grog.fft_plan(), smaps=self.smaps, device=self.device
         )
-        self._op_scale = np.sqrt(np.prod(self.raw_op.grid_shape)) / self.norm_factor
 
-    def update_samples(self, new_samples, *, unsafe=False):
+    @property
+    def norm_factor(self) -> float:
+        """Return the normalization used by PyGROG's Cartesian grid FFT."""
+        return float(np.sqrt(np.prod(self.raw_op.grid_shape)))
+
+    def update_samples(self, new_samples: Array, *, unsafe: bool = False) -> None:
         """Update the trajectory and rebuild its GROG plan."""
         samples = np.asarray(_array_to_numpy(new_samples), dtype=np.float32)
         if samples.size == 0:
@@ -151,36 +163,41 @@ class MRIGrog(FourierOperatorBase):
         self._build_operator()
 
     @property
-    def n_samples(self):
+    def n_samples(self) -> int:
         """Number of sparse grid samples, including GROG's neighbor expansion."""
         return self.raw_op.n_samples
 
     @property
-    def smaps(self):
+    def smaps(self) -> NDArray | None:
         """Sensitivity maps of the operator."""
         return self._smaps
 
     @smaps.setter
-    def smaps(self, new_smaps):
+    def smaps(
+        self,
+        new_smaps: NDArray | str | dict[str, Any] | Callable[..., NDArray] | None,
+    ) -> None:
         if (
             new_smaps is not None
             and not isinstance(new_smaps, (str, dict))
             and not callable(new_smaps)
         ):
             new_smaps = np.asarray(_array_to_numpy(new_smaps), dtype=np.complex64)
-        FourierOperatorBase.smaps.fset(self, new_smaps)
+        super(MRIGrog, type(self)).smaps.__set__(self, new_smaps)
         if hasattr(self, "raw_op"):
             import torch
 
             self.raw_op.smaps = (
                 None if self.smaps is None else torch.as_tensor(self.smaps)
             )
+            # PyGROG 0.1.2 stores this cache separately and does not update it
+            # when ``smaps`` is reassigned.
             self.raw_op._conj_smaps = (
                 None if self.smaps is None else self.raw_op.smaps.conj()
             )
 
     @with_torch
-    def op(self, image):
+    def op(self, image: ArrayT) -> ArrayT:
         """Apply the forward transform from image space to non-Cartesian k-space."""
         import torch
 
@@ -192,10 +209,10 @@ class MRIGrog(FourierOperatorBase):
             image = image.reshape(self.n_batchs, self.n_coils, *self.shape)
         kspace = self.raw_op.forward(image)
         kspace = kspace.reshape(*kspace.shape[: -len(self.raw_op.natural_shape)], -1)
-        return self._safe_squeeze(kspace) * self._op_scale
+        return self._safe_squeeze(kspace)
 
     @with_torch
-    def adj_op(self, coeffs):
+    def adj_op(self, coeffs: ArrayT) -> ArrayT:
         """Apply the adjoint transform from non-Cartesian k-space to image space."""
         import torch
 
@@ -213,4 +230,16 @@ class MRIGrog(FourierOperatorBase):
                 density = density.repeat_interleave(self.raw_op.natural_shape[-1])
             coeffs = coeffs * density.reshape((1,) * (coeffs.ndim - 1) + (-1,))
         image = self.raw_op.adjoint(coeffs)
-        return self._safe_squeeze(image) * self._op_scale
+        return self._safe_squeeze(image)
+
+    def _op(self, image: NDArray, coeffs: NDArray) -> None:
+        raise NotImplementedError("The GROG backend only implements the full op().")
+
+    def _adj_op(self, coeffs: NDArray, image: NDArray) -> None:
+        raise NotImplementedError("The GROG backend only implements the full adj_op().")
+
+    def gram_op(self, data: ArrayT, toeplitz: bool = False) -> ArrayT:
+        """Compute the Gram operator using the generic forward/adjoint path."""
+        if toeplitz:
+            raise NotImplementedError("PyGROG does not expose a Toeplitz GROG plan.")
+        return super().gram_op(data, toeplitz=False)

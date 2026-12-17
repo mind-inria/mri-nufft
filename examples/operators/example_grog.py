@@ -6,7 +6,10 @@ Compare the geometric sparse Fourier operator provided by PyGROG with a
 conventional NUFFT backend. GROG maps trajectory points to nearby Cartesian
 grid points, so its k-space representation contains neighbor-expanded samples
 and is not interchangeable with Fourier samples evaluated directly at the
-original trajectory locations.
+original trajectory locations. The displayed adjoint images each come from
+their own operator's forward data; visual differences illustrate that the
+operators use different sampling representations, not a difference in
+reconstruction quality under a shared measurement model.
 """
 
 import matplotlib.pyplot as plt

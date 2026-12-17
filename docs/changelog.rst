@@ -39,6 +39,7 @@ Deprecations
 New features
 ^^^^^^^^^^^^
 
+- PyGROG geometric ``grog`` backend, installed with the ``grog`` extra (:gh:`371`).
 - Gradient impulse response function (GIRF) correction: ``read_girf``,
   ``read_gradients``, ``compute_girf_interpolators`` and ``apply_girf``, and
   ``read_trajectory(read_pre_post_grad=True)`` to read the gradients outside of
