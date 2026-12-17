@@ -24,6 +24,12 @@ Improvements
 - The ``mlx-nufft`` extra accepts every ``0.3.x`` release of mlx-nufft from
   0.3.3 instead of exactly 0.3.3 (:gh:`447`).
 
+Fixes
+^^^^^
+
+- Siemens raw data shifts are returned in the logical read, phase and slice axes
+  for reconstruction, instead of the patient Sag, Cor and Tra axes.
+
 1.7.0 (2026-12-03)
 ------------------
 
