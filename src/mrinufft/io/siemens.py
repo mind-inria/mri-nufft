@@ -50,17 +50,45 @@ def _remove_oversampling(data: NDArray, axis: int) -> NDArray:
     return np.fft.fft(image, axis=axis)
 
 
-def _slice_position_shifts(twixObj: TwixObj) -> tuple[float, float, float]:
+def _slice_position_shifts(
+    twixObj: TwixObj,
+    frame: Literal["patient", "logical"] = "logical",
+) -> tuple[float, float, float]:
     """Get the slice/volume position offset from ``sSliceArray``.
 
     ``sSliceArray`` is the standard MrProt field for slice/volume position
     and is populated identically across sequences, unlike the raw
     ``slicePos`` mdh field which can be sequence-dependent.
+
+    Parameters
+    ----------
+    twixObj : TwixObj
+        The turbotwix measurement.
+    frame : {"patient", "logical"}, default "patient"
+        ``"patient"`` returns ``(dSag, dCor, dTra)`` in mm (Siemens LPS).
+        ``"logical"`` returns the same offset projected on the sequence's
+        ``(read, phase, slice)`` axes, using the rotation of the first image
+        line. Use it when the trajectory axes are played on (read, phase,
+        slice), as in ``ns_tfl_arb`` (x -> read, y -> phase, z -> slice).
     """
-    return tuple(
-        twixObj.hdr.Phoenix.get(("sSliceArray", "asSlice", 0, "sPosition", ax), 0.0)
-        for ax in ("dSag", "dCor", "dTra")
+    pos = np.array(
+        [
+            twixObj.hdr.Phoenix.get(("sSliceArray", "asSlice", 0, "sPosition", ax), 0.0)
+            for ax in ("dSag", "dCor", "dTra")
+        ],
+        dtype=float,
     )
+    if frame == "patient":
+        return tuple(pos)
+    if frame != "logical":
+        raise ValueError(f"frame must be 'patient' or 'logical', got {frame!r}")
+
+    quat = np.asarray(_first_slice_data(twixObj)["Quaternion"])
+    rot, det = _siemens_quat_to_rot_mat(quat, True)
+    rot = rot[:3, :3].copy()  # columns: read, phase, slice
+    if det < 0:
+        rot[2] = -rot[2]  # undo the affine's Tra flip: keep the pure rotation
+    return tuple(pos @ rot)
 
 
 def _first_slice_data(twixObj: TwixObj) -> dict:
