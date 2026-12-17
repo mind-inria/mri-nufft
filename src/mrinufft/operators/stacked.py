@@ -358,8 +358,24 @@ class MRIStackedNUFFT(FourierOperatorBase):
     @samples.setter
     def samples(self, samples):
         """Set samples."""
-        self._samples2d, self.z_index = self._init_samples(samples, "auto", self.shape)
-        self.operator.samples = self._samples2d
+        self.update_samples(samples)
+
+    def update_samples(self, new_samples: Array, *, unsafe: bool = False):
+        """Update the samples of the stacked operator.
+
+        Parameters
+        ----------
+        new_samples: Array
+            3D sample locations, from which the 2D samples and the z index are
+            recomputed.
+        unsafe: bool, default False
+            Ignored: the 2D samples extracted from the 3D ones are always
+            checked by the 2D operator.
+        """
+        self._samples2d, self.z_index = self._init_samples(
+            new_samples, "auto", self.shape
+        )
+        self.operator.update_samples(self._samples2d)
 
     def __getattr__(self, name: str):
         """Delegate to backend operator."""
