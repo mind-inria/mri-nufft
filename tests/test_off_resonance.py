@@ -4,7 +4,7 @@ import logging
 
 import numpy as np
 import numpy.testing as npt
-from pytest import fixture, importorskip, mark
+from pytest import fixture, importorskip, mark, raises
 from helpers import (
     CasesTrajectories,
     assert_correlate,
@@ -340,6 +340,8 @@ def test_orc_update_samples(backend):
     npt.assert_allclose(
         ksp, _array_to_numpy(expected.op(image)), atol=1e-4 * np.abs(ksp).max()
     )
+    with raises(ValueError, match="number of samples cannot change"):
+        updated.samples = samples[:-1]
 
 
 @mark.parametrize("backend", param_backends("finufft"))

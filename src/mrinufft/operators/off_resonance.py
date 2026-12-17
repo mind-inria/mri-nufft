@@ -244,9 +244,15 @@ class MRIFourierCorrected(FourierOperatorBase):
         """Update the sample locations of the underlying operator.
 
         The interpolators depend on the readout time and the field map only, so
-        they are kept: the readout must be the same, e.g. for the frames of a
-        dynamic acquisition sampled on different trajectories.
+        they are kept: the readout and the number of samples must be the same,
+        e.g. for the frames of a dynamic acquisition sampled on different
+        trajectories.
         """
+        if (n_samples := len(new_samples)) != self.n_samples:
+            raise ValueError(
+                f"The number of samples cannot change ({self.n_samples} to "
+                f"{n_samples}): the interpolators are fit to the readout."
+            )
         self._fourier_op.update_samples(new_samples, unsafe=unsafe)
 
     @property
