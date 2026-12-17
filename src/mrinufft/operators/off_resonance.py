@@ -250,6 +250,16 @@ class MRIFourierCorrected(FourierOperatorBase):
         self._fourier_op.update_samples(new_samples, unsafe=unsafe)
 
     @property
+    def _grad_wrt_traj(self) -> bool:
+        # The trajectory-gradient plan belongs to the wrapped operator, which
+        # refreshes it in update_samples only if its own flag is set.
+        return self._fourier_op._grad_wrt_traj
+
+    @_grad_wrt_traj.setter
+    def _grad_wrt_traj(self, value: bool) -> None:
+        self._fourier_op._grad_wrt_traj = value
+
+    @property
     def density(self) -> NDArray | None:
         """Density compensation of the underlying operator."""
         return self._fourier_op.density

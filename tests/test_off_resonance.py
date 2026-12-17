@@ -4,7 +4,7 @@ import logging
 
 import numpy as np
 import numpy.testing as npt
-from pytest import fixture, mark
+from pytest import fixture, importorskip, mark
 from helpers import (
     CasesTrajectories,
     assert_correlate,
@@ -340,4 +340,36 @@ def test_orc_update_samples(backend):
     ksp = _array_to_numpy(updated.op(image))
     npt.assert_allclose(
         ksp, _array_to_numpy(expected.op(image)), atol=1e-4 * np.abs(ksp).max()
+    )
+
+
+@mark.parametrize("backend", param_backends("finufft"))
+def test_orc_update_samples_grad_traj(backend):
+    """Trajectory gradients follow the samples updated through the wrapper."""
+    torch = importorskip("torch")
+
+    samples, shape = CasesTrajectories().case_random2D()
+    new_samples, _ = CasesTrajectories().case_random2D(seed=1)
+    b0_map, mask = make_b0map(shape, b0range=(-300, 300))
+    readout_time = np.linspace(0, 5e-2, len(samples), dtype=np.float32)
+
+    def autograd_operator(samples):
+        nufft = get_operator(backend)(
+            samples.astype(np.float32), shape, density=False, squeeze_dims=False
+        )
+        return nufft.with_off_resonance_correction(
+            b0_map=b0_map, mask=mask, readout_time=readout_time
+        ).make_autograd(wrt_data=False, wrt_traj=True)
+
+    def traj_grad(autograd_op, kspace):
+        autograd_op.adj_op(kspace).abs().square().sum().backward()
+        return autograd_op.samples.grad.numpy()
+
+    updated = autograd_operator(samples)
+    updated.samples = torch.tensor(new_samples, dtype=torch.float32, requires_grad=True)
+    expected = autograd_operator(new_samples)
+    kspace = torch.from_numpy(kspace_from_op(expected.nufft_op))
+    grad = traj_grad(expected, kspace)
+    npt.assert_allclose(
+        traj_grad(updated, kspace), grad, atol=1e-4 * np.abs(grad).max()
     )
