@@ -299,8 +299,7 @@ def test_orc_adjoint(orc_operator):
     assert_correlate(img.squeeze(), img_ideal, slope_err=0.005, r_value_err=0.002)
 
 
-# cufinufft is left out: its update_samples does not match a fresh operator
-@mark.parametrize("backend", param_backends("finufft", "gpunufft"))
+@mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))
 def test_orc_update_samples(backend):
     """Updating the samples of the corrected operator updates the wrapped one."""
     samples, shape = CasesTrajectories().case_random2D()
