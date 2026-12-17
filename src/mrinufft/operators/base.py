@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from mrinufft.operators.outerfaces import DeepInvPhyNufft, MRProNUFFT
     from mrinufft.operators.stacked import MRIStackedNUFFT, MRIStackedNUFFTGPU
     from mrinufft.operators.off_resonance import MRIFourierCorrected
+    from mrinufft.operators.pooled import MRIPooledNUFFT
 
 # Mapping between numpy float and complex types.
 DTYPE_R2C = {"float32": "complex64", "float64": "complex128"}
@@ -407,6 +408,22 @@ class FourierOperatorBase(ABC):
         return MRIFourierCorrected(
             self, b0_map, readout_time, r2star_map, mask, interpolator
         )
+
+    def with_pooled(self, samples: Array) -> MRIPooledNUFFT:
+        """Return the operator of the samples of several frames, pooled.
+
+        ``self`` is the operator of one frame; ``samples`` holds the samples of
+        all the frames, ``(n_frames, n_samples, ndim)`` or
+        ``(n_frames * n_samples, ndim)``. The frames are computed one after the
+        other with the plan of ``self``, so the memory is that of one frame.
+
+        See Also
+        --------
+        :class:`~mrinufft.operators.pooled.MRIPooledNUFFT`, :ref:`nufft-pooled`
+        """
+        from .pooled import MRIPooledNUFFT
+
+        return MRIPooledNUFFT(self, samples)
 
     def compute_toeplitz_kernel(self) -> Array:
         """Compute the Toeplitz kernel and set it."""

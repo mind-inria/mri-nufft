@@ -29,6 +29,7 @@ from .base import (
     check_backend,
 )
 from .off_resonance import MRIFourierCorrected
+from .pooled import MRIPooledNUFFT
 from .stacked import MRIStackedNUFFT
 from .subspace import MRISubspace
 from .cartesian import MRICartesianOperator
@@ -37,6 +38,7 @@ from .toeplitz import compute_toeplitz_kernel, apply_toeplitz_kernel
 __all__ = [
     "FourierOperatorBase",
     "MRIFourierCorrected",
+    "MRIPooledNUFFT",
     "MRIStackedNUFFT",
     "MRISubspace",
     "MRICartesianOperator",

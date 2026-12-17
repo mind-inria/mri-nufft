@@ -250,6 +250,42 @@ If the k-space trajectory consists of a stacked of equally (or a subsampling of)
 
    You can use the stacked nufft operator by using a ``stacked-*`` backend, and provide a 3D stacked trajectory. See :py:mod:`mrinufft.operators.stacked` for more details.
 
+.. _nufft-pooled:
+
+Pooled NUFFT
+~~~~~~~~~~~~
+
+A long acquisition is often made of :math:`T` frames, each sampling the k-space along its own trajectory :math:`\Omega_t` (dynamic or time-resolved imaging).
+Reconstructing one image from all the frames needs the operator of all the samples, whose plan (the sorted samples, the spreading buffers and the k-space of every coil) can outgrow the GPU memory.
+That operator stacks the operators of the frames, so its adjoint is a sum over the frames:
+
+.. math::
+
+   \mathcal{F}_\Omega = \begin{bmatrix} \mathcal{F}_{\Omega_1} \\ \vdots \\ \mathcal{F}_{\Omega_T} \end{bmatrix},
+   \qquad
+   \mathcal{F}_\Omega^H \boldsymbol{y} = \sum_{t=1}^T \mathcal{F}_{\Omega_t}^H \boldsymbol{y}_t,
+   \qquad
+   \mathcal{F}_\Omega^H \mathcal{F}_\Omega = \sum_{t=1}^T \mathcal{F}_{\Omega_t}^H \mathcal{F}_{\Omega_t}
+
+The pooled NUFFT computes it with a single operator planned for one frame: before each frame, the operator is moved to the samples of that frame with ``update_samples``.
+The forward operator concatenates the k-space of the frames, the adjoint and the data-consistency gradient accumulate the images of the frames.
+The memory is that of one frame, and only the (small) samples of all the frames are kept, at the cost of re-planning the samples :math:`T` times per call.
+
+.. code-block:: python
+
+   # samples: (n_frames, n_samples_per_frame, ndim)
+   one_frame = get_operator("cufinufft")(samples[0], shape, n_coils=n_coils, smaps=smaps)
+   nufft = one_frame.with_pooled(samples)  # the operator of all the samples
+   image = nufft.adj_op(kspace)  # kspace: (n_coils, n_frames * n_samples_per_frame)
+
+Any operator that supports ``update_samples`` can be pooled, including an operator with off-resonance correction, whose interpolators only depend on the readout, the same in all the frames.
+Autodiff (:ref:`nufft-autodiff`) works with respect to the data and to the samples of all the frames.
+
+.. note::
+
+   All the frames must have the same number of samples, and density compensation is not supported, as the density of one frame is not the density of all the samples.
+   See :py:class:`~mrinufft.operators.pooled.MRIPooledNUFFT`.
+
 .. _nufft-algo:
 
 The Non Uniform Fast Fourier Transform in practice
