@@ -13,6 +13,8 @@ from helpers import (
     case_id,
     cases_of,
     from_interface,
+    image_from_op,
+    param_backends,
     parametrize_array_interface,
     random_smaps,
     to_interface,
@@ -231,3 +233,16 @@ def test_adj_op_smaps_update(
         atol=3e-2 if operator.backend == "finufft" else 1e-4,
         rtol=1e-4,
     )
+
+
+@mark.parametrize("backend", param_backends("cufinufft"))
+def test_update_samples_double(backend):
+    """An update keeps the double precision of the operator."""
+    samples, shape = CasesTrajectories().case_random2D()
+    new_samples, _ = CasesTrajectories().case_random2D(seed=1)
+    operator = get_operator(backend)(samples, shape, density=False)
+    operator.update_samples(new_samples)
+    expected = get_operator(backend)(new_samples, shape, density=False)
+    image = image_from_op(expected)
+    ksp = expected.op(image)
+    npt.assert_allclose(operator.op(image), ksp, atol=1e-6 * np.abs(ksp).max())

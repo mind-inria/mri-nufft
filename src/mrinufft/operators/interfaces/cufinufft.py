@@ -350,7 +350,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         if not unsafe:
             self._samples = cp.array(
                 proper_trajectory(new_samples, normalize="pi"), copy=None
-            ).astype(np.float32, order="F", copy=False)
+            ).astype(self.dtype, order="F", copy=False)
         else:
             self._samples = new_samples
         for typ in [1, 2, "grad"]:

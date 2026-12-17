@@ -203,3 +203,29 @@ def test_stacked2traj3d():
 
     npt.assert_allclose(traj2d_back, traj2d)
     npt.assert_allclose(z_index_back, z_index)
+
+
+def test_stack_update_samples(stacked_class):
+    """Updating the samples matches an operator built on the new samples."""
+    cls, backend = stacked_class
+    samples, shape2d = CasesTrajectories().case_random2D()
+    new_samples, _ = CasesTrajectories().case_random2D(seed=1)
+    shape = (*shape2d, 8)
+
+    def stacked_operator(samples2d, z_index):
+        return cls(
+            samples=stacked2traj3d(samples2d, z_index, shape[-1]),
+            shape=shape,
+            backend=backend,
+            n_coils=2,
+            smaps=None,
+        )
+
+    updated = stacked_operator(samples, np.arange(0, 8, 2))
+    updated.update_samples(stacked2traj3d(new_samples, np.arange(1, 8, 2), shape[-1]))
+    expected = stacked_operator(new_samples, np.arange(1, 8, 2))
+    npt.assert_array_equal(updated.z_index, expected.z_index)
+    npt.assert_allclose(updated.samples, expected.samples)
+    image = image_from_op(expected)
+    ksp = expected.op(image)
+    npt.assert_allclose(updated.op(image), ksp, atol=1e-4 * np.abs(ksp).max())
