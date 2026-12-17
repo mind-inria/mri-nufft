@@ -71,6 +71,17 @@ if DEEPINV_AVAILABLE:
             """Pseudo-inverse operation."""
             return self._operator.nufft_op.pinv_solver(y, **kwargs)
 
+        def update_parameters(self, samples: Tensor | None = None, **kwargs):
+            """Update the parameters of the physics.
+
+            ``samples`` updates the trajectory of the wrapped operator: the base
+            class would assign it to the physics, shadowing the delegated
+            attribute without updating the plan.
+            """
+            if samples is not None:
+                self._operator.update_samples(samples)
+            super().update_parameters(**kwargs)
+
         def __getattr__(self, name):
             """Get attribute."""
             try:
