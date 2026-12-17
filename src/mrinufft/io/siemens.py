@@ -64,7 +64,7 @@ def _slice_position_shifts(
     ----------
     twixObj : TwixObj
         The turbotwix measurement.
-    frame : {"patient", "logical"}, default "patient"
+    frame : {"patient", "logical"}, default "logical"
         ``"patient"`` returns ``(dSag, dCor, dTra)`` in mm (Siemens LPS).
         ``"logical"`` returns the same offset projected on the sequence's
         ``(read, phase, slice)`` axes, using the rotation of the first image
