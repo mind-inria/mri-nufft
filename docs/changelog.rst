@@ -18,8 +18,9 @@ New features
 - :meth:`~mrinufft.operators.base.FourierOperatorBase.with_pooled` returns the
   operator of the samples of several frames, computed frame by frame with the
   plan of one frame (:class:`~mrinufft.operators.pooled.MRIPooledNUFFT`): the
-  memory of one frame for the operator of all the samples. See
-  :ref:`nufft-pooled`.
+  memory of one frame for the operator of all the samples. The frames can be
+  computed in parallel on several GPUs with ``n_gpus`` and ``n_jobs_per_gpu``.
+  See :ref:`nufft-pooled`.
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
 

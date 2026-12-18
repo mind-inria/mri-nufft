@@ -5,9 +5,9 @@ import numpy.testing as npt
 import pytest
 
 from mrinufft.operators import check_backend, get_operator
-from mrinufft._array_compat import AUTOGRAD_AVAILABLE
+from mrinufft._array_compat import AUTOGRAD_AVAILABLE, CUPY_AVAILABLE
 
-SHAPE, N_FRAMES, K = (16, 16), 3, 200
+SHAPE, N_FRAMES, K = (16, 16), 5, 200
 
 
 def _backends():
@@ -20,6 +20,27 @@ def _backends():
 
 @pytest.fixture(params=list(_backends()))
 def backend(request):
+    return request.param
+
+
+def _n_gpus():
+    if not CUPY_AVAILABLE:
+        return 0
+    import cupy as cp
+
+    return cp.cuda.runtime.getDeviceCount()
+
+
+@pytest.fixture(
+    params=[
+        (1, 1),
+        pytest.param((1, 2), marks=pytest.mark.skipif(_n_gpus() < 1, reason="no GPU")),
+        pytest.param((2, 1), marks=pytest.mark.skipif(_n_gpus() < 2, reason="1 GPU")),
+    ],
+    ids=["serial", "2jobs", "2gpus"],
+)
+def workers(request):
+    """``(n_gpus, n_jobs_per_gpu)`` of the pooled operator."""
     return request.param
 
 
@@ -47,10 +68,10 @@ def data(n_coils):
     return samples, smaps, img, ksp.astype(np.complex64)
 
 
-def _ops(backend, samples, smaps, n_coils):
+def _ops(backend, samples, smaps, n_coils, workers=(1, 1)):
     kw = dict(shape=SHAPE, n_coils=n_coils, smaps=smaps, squeeze_dims=False)
     full = get_operator(backend)(samples.reshape(-1, 2), **kw)
-    pooled = get_operator(backend)(samples[0], **kw).with_pooled(samples)
+    pooled = get_operator(backend)(samples[0], **kw).with_pooled(samples, *workers)
     return full, pooled
 
 
@@ -66,9 +87,9 @@ def _close(a, b):
     npt.assert_allclose(a, b, atol=1e-3 * np.abs(b).max(), rtol=0)
 
 
-def test_pooled_equals_full(backend, n_coils, data):
+def test_pooled_equals_full(backend, n_coils, data, workers):
     samples, smaps, img, ksp = data
-    full, pooled = _ops(backend, samples, smaps, n_coils)
+    full, pooled = _ops(backend, samples, smaps, n_coils, workers)
     x = img if smaps is not None else np.broadcast_to(img, (n_coils, *SHAPE)).copy()
     assert pooled.n_samples == full.n_samples
     npt.assert_allclose(_np(pooled.samples), _np(full.samples), atol=1e-6)
@@ -77,7 +98,7 @@ def test_pooled_equals_full(backend, n_coils, data):
     _close(pooled.data_consistency(x, ksp), full.data_consistency(x, ksp))
 
 
-def test_pooled_off_resonance(backend, data):
+def test_pooled_off_resonance(backend, data, workers):
     samples, smaps, img, ksp = data
     b0 = np.random.default_rng(1).uniform(-50, 50, SHAPE).astype(np.float32)
     t = np.linspace(0, 5e-3, 50, dtype=np.float32)  # one readout: 4 shots a frame
@@ -85,7 +106,7 @@ def test_pooled_off_resonance(backend, data):
     full, pooled = _ops(backend, samples, None, 1)
     full = full.with_off_resonance_correction(**orc)
     one = get_operator(backend)(samples[0], shape=SHAPE, squeeze_dims=False)
-    pooled = one.with_off_resonance_correction(**orc).with_pooled(samples)
+    pooled = one.with_off_resonance_correction(**orc).with_pooled(samples, *workers)
     _close(pooled.op(img), full.op(img))
     _close(pooled.adj_op(ksp[:1]), full.adj_op(ksp[:1]))
 
@@ -110,11 +131,11 @@ def test_density_rejected(data):
 
 @pytest.mark.skipif(not AUTOGRAD_AVAILABLE, reason="torch unavailable")
 @pytest.mark.parametrize("wrt_traj", [False, True], ids=["data", "traj"])
-def test_pooled_autodiff(backend, n_coils, data, wrt_traj):
+def test_pooled_autodiff(backend, n_coils, data, wrt_traj, workers):
     import torch
 
     samples, smaps, img, ksp = data
-    full, pooled = _ops(backend, samples, smaps, n_coils)
+    full, pooled = _ops(backend, samples, smaps, n_coils, workers)
     # cufinufft computes the trajectory gradient on the GPU
     device = "cuda" if backend == "cufinufft" else "cpu"
     grads = []

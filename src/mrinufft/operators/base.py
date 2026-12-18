@@ -200,6 +200,12 @@ class FourierOperatorBase(ABC):
     #: Backend-specific low-level NUFFT object, when the backend has one.
     raw_op: Any
 
+    def __new__(cls, *args, **kwargs):
+        """Keep the arguments, to build the operator again (see ``with_pooled``)."""
+        obj = super().__new__(cls)
+        obj._init_args = (args, kwargs)
+        return obj
+
     def __init__(self, *args, **kwargs):
         if not self.available:
             raise RuntimeError(f"'{self.backend}' backend is not available.")
@@ -409,13 +415,17 @@ class FourierOperatorBase(ABC):
             self, b0_map, readout_time, r2star_map, mask, interpolator
         )
 
-    def with_pooled(self, samples: Array) -> MRIPooledNUFFT:
+    def with_pooled(
+        self, samples: Array, n_gpus: int = 1, n_jobs_per_gpu: int = 1
+    ) -> MRIPooledNUFFT:
         """Return the operator of the samples of several frames, pooled.
 
         ``self`` is the operator of one frame; ``samples`` holds the samples of
         all the frames, ``(n_frames, n_samples, ndim)`` or
         ``(n_frames * n_samples, ndim)``. The frames are computed one after the
-        other with the plan of ``self``, so the memory is that of one frame.
+        other with the plan of ``self``, so the memory is that of one frame, or
+        in parallel by ``n_jobs_per_gpu`` copies of ``self`` on each of
+        ``n_gpus`` GPUs.
 
         See Also
         --------
@@ -423,7 +433,7 @@ class FourierOperatorBase(ABC):
         """
         from .pooled import MRIPooledNUFFT
 
-        return MRIPooledNUFFT(self, samples)
+        return MRIPooledNUFFT(self, samples, n_gpus, n_jobs_per_gpu)
 
     def compute_toeplitz_kernel(self) -> Array:
         """Compute the Toeplitz kernel and set it."""
