@@ -250,6 +250,57 @@ If the k-space trajectory consists of a stacked of equally (or a subsampling of)
 
    You can use the stacked nufft operator by using a ``stacked-*`` backend, and provide a 3D stacked trajectory. See :py:mod:`mrinufft.operators.stacked` for more details.
 
+.. _nufft-pooled:
+
+Pooled NUFFT
+~~~~~~~~~~~~
+
+A long acquisition is often made of :math:`T` frames, each sampling the k-space along its own trajectory :math:`\Omega_t` (dynamic or time-resolved imaging).
+Reconstructing one image from all the frames needs the operator of all the samples, whose plan (the sorted samples, the spreading buffers and the k-space of every coil) can outgrow the GPU memory.
+That operator stacks the operators of the frames, so its adjoint is a sum over the frames:
+
+.. math::
+
+   \mathcal{F}_\Omega = \begin{bmatrix} \mathcal{F}_{\Omega_1} \\ \vdots \\ \mathcal{F}_{\Omega_T} \end{bmatrix},
+   \qquad
+   \mathcal{F}_\Omega^H \boldsymbol{y} = \sum_{t=1}^T \mathcal{F}_{\Omega_t}^H \boldsymbol{y}_t,
+   \qquad
+   \mathcal{F}_\Omega^H \mathcal{F}_\Omega = \sum_{t=1}^T \mathcal{F}_{\Omega_t}^H \mathcal{F}_{\Omega_t}
+
+The pooled NUFFT computes it with a single operator planned for one frame: before each frame, the operator is moved to the samples of that frame with ``update_samples``.
+The forward operator concatenates the k-space of the frames, the adjoint and the data-consistency gradient accumulate the images of the frames.
+The memory is that of one frame, and only the (small) samples of all the frames are kept, at the cost of re-planning the samples :math:`T` times per call.
+
+.. code-block:: python
+
+   # samples: (n_frames, n_samples_per_frame, ndim)
+   one_frame = get_operator("cufinufft")(samples[0], shape, n_coils=n_coils, smaps=smaps)
+   nufft = one_frame.with_pooled(samples)  # the operator of all the samples
+   image = nufft.adj_op(kspace)  # kspace: (n_coils, n_frames * n_samples_per_frame)
+
+Any operator that supports ``update_samples`` can be pooled, including an operator with off-resonance correction, whose interpolators only depend on the readout, the same in all the frames.
+Autodiff (:ref:`nufft-autodiff`) works with respect to the data and to the samples of all the frames.
+
+The frames can also be computed in parallel, on one or several GPUs of a node:
+
+.. code-block:: python
+
+   # 2 frames at a time on each of 8 GPUs (as numbered by CUDA_VISIBLE_DEVICES)
+   nufft = one_frame.with_pooled(samples, n_gpus=8, n_jobs_per_gpu=2)
+   image = nufft.adj_op(kspace)  # same result, on the device of kspace
+
+Each of the ``n_gpus * n_jobs_per_gpu`` workers is a thread that holds a copy of the operator on its GPU and CUDA stream, built again from the arguments the operator was constructed with.
+The frames are dealt to the workers in turn, each worker sends back the k-space of its frames (forward) or the sum of their images (adjoint), and the result is gathered on the device of the input.
+The copies between GPUs go through pinned host memory, as direct copies are slow without NVLink.
+The memory is then that of one frame per worker.
+
+.. note::
+
+   All the frames must have the same number of samples, and density compensation is not supported, as the density of one frame is not the density of all the samples.
+   Parallel frames need cupy, and a backend that releases the GIL during its transforms, as cufinufft and finufft do; gpuNUFFT does not, so its workers do not overlap.
+   Several jobs per GPU help only when one frame does not fill the GPU.
+   See :py:class:`~mrinufft.operators.pooled.MRIPooledNUFFT`.
+
 .. _nufft-algo:
 
 The Non Uniform Fast Fourier Transform in practice
