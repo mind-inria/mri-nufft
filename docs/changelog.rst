@@ -12,6 +12,21 @@ directly.
 Unreleased
 ----------
 
+New features
+^^^^^^^^^^^^
+
+- The ``mlx-nufft`` backend supports autodiff with respect to the data and the
+  trajectory, as ``finufft`` does (:gh:`447`).
+
+Improvements
+^^^^^^^^^^^^
+
+- The ``mlx-nufft`` extra accepts every ``0.3.x`` release of mlx-nufft from
+  0.3.3 instead of exactly 0.3.3 (:gh:`447`).
+
+1.7.0 (2026-12-03)
+------------------
+
 Breaking changes
 ^^^^^^^^^^^^^^^^
 
@@ -52,6 +67,11 @@ New features
 - ``write_trajectory(pad_to_multiple_of_4=True)`` pads the gradient waveforms to a
   multiple of four samples (:gh:`423`).
 - The API stability and deprecation policy, and this changelog.
+- :func:`~mrinufft.io.read_trajectory` returns the acquisition metadata of the file
+  as an ``Acquisition`` in ``params["acq"]``, and its parameters can be passed back
+  to :func:`~mrinufft.io.write_trajectory` (:gh:`438`).
+- ``read_trajectory(clip=False)`` keeps the k-space locations exceeding the
+  normalization factor instead of clipping them (:gh:`440`).
 - The package ships its type annotations (``py.typed``). The ``op``, ``adj_op``,
   ``gram_op``, ``data_consistency`` and ``pinv_solver`` methods of the operators
   return the array library they are given (NumPy or PyTorch), and ``get_density``,
@@ -72,6 +92,10 @@ Improvements
 Fixes
 ^^^^^
 
+- The ``finufft`` backend works with finufft 2.6, which raises an error for the
+  tolerances it predicts to be unreachable, such as the default ``eps`` in single
+  precision. They are allowed, as with earlier versions, and finufft warnings are
+  silenced: pass ``showwarn=1`` to the operator to see them (:gh:`426`).
 - ESPIRiT gives accurate sensitivity maps again after the PISCO refactor of 1.6.0,
   and PISCO is warm-started and keeps single precision (:gh:`424`).
 - With a complex (B0 + R2*) field map, the off-resonance histogram keeps the B0
@@ -105,6 +129,12 @@ Fixes
 - ``make_b0map``, ``make_t2smap``, ``get_gridded_trajectory``,
   ``connect_gradient`` and ``min_length_connection`` raise a clear error instead
   of an ``UnboundLocalError`` on unsupported inputs (:gh:`435`).
+- The ``hann``, ``hanning`` and ``hamming`` windows in
+  :func:`~mrinufft.extras.low_frequency` are zeroed outside the threshold
+  radius instead of wrapping periodically (:gh:`443`).
+- The gradient with respect to the field map of the forward operator
+  (``make_autograd(wrt_field_map=True)``) is correct for complex images: it
+  missed the complex conjugate of the image.
 
 1.6.0 (2026-10-29)
 ------------------

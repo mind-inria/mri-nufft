@@ -14,11 +14,20 @@ from mrinufft._array_compat import _array_to_numpy
 FINUFFT_AVAILABLE = True
 try:
     import finufft
+    from packaging.version import Version
     from finufft._interfaces import Plan
 except ImportError:
     FINUFFT_AVAILABLE = False
 
 DTYPE_R2C = {"float32": "complex64", "float64": "complex128"}
+
+
+def _compat_opts(kwargs):
+    """Add the options needed by the installed finufft version."""
+    if Version(finufft.__version__).release >= (2, 6):
+        # The default eps is flagged as unachievable in single precision.
+        return {"allow_tol_too_small": 1, "showwarn": 0, **kwargs}
+    return kwargs
 
 
 class RawFinufftPlan:
@@ -38,16 +47,13 @@ class RawFinufftPlan:
         self.n_trans = n_trans
         self.n_samples = len(samples)
 
-        if finufft.__version__ >= "2.6.0":
-            kwargs["allow_eps_too_small"] = 1
-
         self.plan = Plan(
             2,
             self.shape,
             self.n_trans,
             self.eps,
             dtype=DTYPE_R2C[str(samples.dtype)],
-            **kwargs,
+            **_compat_opts(kwargs),
         )
         self.grad_plan: Plan
 
@@ -190,7 +196,7 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
             self.raw_op.eps,
             dtype=DTYPE_R2C[str(self.samples.dtype)],
             isign=1,
-            **kwargs,
+            **_compat_opts(kwargs),
         )
         self.raw_op._set_pts(typ="grad", samples=self.samples)
 
@@ -230,7 +236,6 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
             shape=volume_shape,
             upsampfac=osf,
             spreadinterponly=1,
-            spread_kerevalmeth=0,
             **kwargs,
         )
         density_comp = np.ones(kspace_loc.shape[0], dtype=grid_op.cpx_dtype)

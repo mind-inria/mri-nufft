@@ -50,7 +50,9 @@ def _backward_op_field_map(
         nufft.full_readout_time,
         device=dy.device,
     )
-    tmp = x * nufft.adj_op(dy * full_readout_time)
+    # y = A(Delta) x is holomorphic in Delta, with dy/dDelta(r) = x(r) t e(r):
+    # the vector-Jacobian product conjugates x.
+    tmp = x.conj() * nufft.adj_op(dy * full_readout_time)
     return tmp
 
 
@@ -204,7 +206,7 @@ class MRINufftAutoGrad(torch.nn.Module):
         self.nufft_op._grad_wrt_data = wrt_data
         self.nufft_op._grad_wrt_field_map = wrt_field_map
         if wrt_traj:
-            if self.nufft_op.backend in ["finufft", "cufinufft"]:
+            if self.nufft_op.backend in ["finufft", "cufinufft", "mlx-nufft"]:
                 # Defined by the backend, or forwarded by wrappers through
                 # __getattr__ (e.g. MRIFourierCorrected).
                 self.nufft_op._make_plan_grad()  # ty: ignore[missing-attribute]

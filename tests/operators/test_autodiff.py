@@ -42,7 +42,10 @@ CONFIGS = [(*c, 0) for c in _CONFIGS] + [
 ]
 
 
-@fixture(scope="module", params=param_backends("cufinufft", "finufft", "gpunufft"))
+@fixture(
+    scope="module",
+    params=param_backends("cufinufft", "finufft", "gpunufft", "mlx-nufft"),
+)
 def backend(request):
     """Backend under test."""
     return request.param
