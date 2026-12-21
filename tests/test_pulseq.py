@@ -51,8 +51,6 @@ def test_detect_rotations_degenerate_and_nonrotational():
 
 def test_pulseq_rotations_and_fallback(tmp_path, monkeypatch, caplog):
     pp = pytest.importorskip("pypulseq")
-    if not hasattr(pp, "rotate_3d"):
-        pytest.skip("PyPulseq does not provide rotate_3d")
     acq = Acquisition(
         fov=(0.2, 0.24, 0.3),
         img_size=(64, 64, 64),
@@ -96,8 +94,6 @@ def test_pulseq_rotations_and_fallback(tmp_path, monkeypatch, caplog):
 
 def test_nonrotational_pulseq_uses_individual_gradients(monkeypatch):
     pp = pytest.importorskip("pypulseq")
-    if not hasattr(pp, "rotate_3d"):
-        pytest.skip("PyPulseq does not provide rotate_3d")
     trajectory = np.zeros((2, 32, 3))
     trajectory[0, :, 0] = np.linspace(0, 0.001, 32)
     trajectory[1, :, 0] = np.linspace(0, 0.002, 32)
