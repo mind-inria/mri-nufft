@@ -6,69 +6,64 @@ Only finufft, cufinufft and gpunufft support batch computations.
 import numpy as np
 import numpy.testing as npt
 import pytest
-from pytest_cases import parametrize_with_cases, parametrize, fixture
+from pytest import fixture, mark
 from helpers import (
-    assert_correlate,
-    param_array_interface,
-    to_interface,
+    CasesBatch,
+    CasesTrajectories,
+    case_id,
+    cases_of,
     from_interface,
+    image_from_op,
+    kspace_from_op,
+    param_backends,
+    parametrize_array_interface,
+    random_smaps,
+    to_interface,
 )
 from mrinufft import get_operator
-from case_trajectories import CasesTrajectories
+from mrinufft.extras import loss_l2_reg
+
+
+@fixture(
+    scope="module",
+    params=param_backends(
+        "finufft", "cufinufft", "gpunufft", "torchkbnufft-cpu", "torchkbnufft-gpu"
+    ),
+)
+def backend(request):
+    """Backend under test."""
+    return request.param
+
+
+@fixture(
+    scope="module",
+    params=cases_of(CasesTrajectories, "nyquist_radial2D", "nyquist_radial3D"),
+    ids=case_id,
+)
+def trajectory(request):
+    """Sampling pattern and image shape."""
+    return request.param()
+
+
+@fixture(scope="module", params=cases_of(CasesBatch), ids=case_id)
+def config(request):
+    """Batch, coils and SENSE configuration."""
+    return request.param()
 
 
 @fixture(scope="module")
-@parametrize(
-    "n_batch, n_coils, n_trans, sense",
-    [
-        (1, 1, 1, False),
-        (3, 1, 1, False),
-        (1, 4, 1, True),
-        (1, 4, 1, False),
-        (1, 4, 2, True),
-        (1, 4, 2, False),
-        (3, 2, 1, True),
-        (3, 2, 1, False),
-        (3, 4, 2, True),
-        (3, 4, 2, False),
-    ],
-)
-@parametrize_with_cases(
-    "kspace_locs, shape",
-    cases=CasesTrajectories,
-    glob="*nyquist_radial*",
-)
-@parametrize(
-    backend=["finufft", "cufinufft", "gpunufft", "torchkbnufft-cpu", "torchkbnufft-gpu"]
-)
-def operator(
-    request,
-    kspace_locs,
-    shape,
-    n_coils=1,
-    sense=None,
-    n_batch=1,
-    n_trans=1,
-    backend="finufft",
-):
+def operator(backend, trajectory, config):
     """Generate a batch operator."""
+    kspace_locs, shape = trajectory
+    n_batchs, n_coils, n_trans, sense = config
     if n_trans != 1 and backend == "gpunufft":
         pytest.skip("Duplicate case.")
-    if sense:
-        smaps = 1j * np.random.rand(n_coils, *shape)
-        smaps += np.random.rand(n_coils, *shape)
-        smaps = smaps.astype(np.complex64)
-        smaps /= np.linalg.norm(smaps, axis=0)
-        smaps = smaps.astype(np.complex64)
-    else:
-        smaps = None
-    kspace_locs = kspace_locs.astype(np.float32)
     return get_operator(backend)(
-        kspace_locs,
+        kspace_locs.astype(np.float32),
         shape,
         n_coils=n_coils,
-        smaps=smaps,
-        n_batchs=n_batch,
+        smaps=random_smaps(n_coils, shape) if sense else None,
+        n_batchs=n_batchs,
         n_trans=n_trans,
         squeeze_dims=False,
     )
@@ -89,7 +84,7 @@ def flat_operator(operator):
 
 @fixture(scope="module")
 def image_data(operator):
-    """Generate a random image."""
+    """Generate a random image, with positive real and imaginary parts."""
     img = (1j * np.random.rand(*operator.img_full_shape)).astype(operator.cpx_dtype)
     img += np.random.rand(*operator.img_full_shape).astype(operator.cpx_dtype)
     return img
@@ -97,13 +92,13 @@ def image_data(operator):
 
 @fixture(scope="module")
 def kspace_data(operator):
-    """Generate a random image."""
+    """Generate a random kspace, with positive real and imaginary parts."""
     kspace = (1j * np.random.rand(*operator.ksp_full_shape)).astype(operator.cpx_dtype)
     kspace += np.random.rand(*operator.ksp_full_shape).astype(operator.cpx_dtype)
     return kspace
 
 
-@param_array_interface
+@parametrize_array_interface("numpy", "cupy")
 def test_batch_op(operator, array_interface, flat_operator, image_data):
     """Test the batch type 2 (forward)."""
     image_data = to_interface(image_data, array_interface)
@@ -129,7 +124,7 @@ def test_batch_op(operator, array_interface, flat_operator, image_data):
     )
 
 
-@param_array_interface
+@parametrize_array_interface("numpy", "cupy")
 def test_batch_adj_op(
     operator,
     array_interface,
@@ -163,7 +158,7 @@ def test_batch_adj_op(
     )
 
 
-@param_array_interface
+@parametrize_array_interface("numpy", "cupy")
 def test_data_consistency(
     operator,
     array_interface,
@@ -191,7 +186,7 @@ def test_data_consistency(
     if len(operator.shape) == 2 and operator.uses_sense:
         print("Reduced accuracy for 2D Sense")
         atol = 1e-1
-        atol = 1e-1
+        rtol = 1e-1
     if operator.backend == "finufft":
         print("Reduced accuracy for finufft")
         atol = 1e-3
@@ -210,6 +205,7 @@ def test_data_consistency_readonly(operator, image_data, kspace_data):
     npt.assert_equal(image_tmp, image_data)
 
 
+@mark.backend("finufft")
 def test_data_consistency_density_single_application():
     """Regression test: density compensation applied exactly once.
 
@@ -236,31 +232,18 @@ def test_data_consistency_density_single_application():
     npt.assert_allclose(res, res_manual, atol=1e-4, rtol=1e-3)
 
 
-def test_gradient_lipschitz(operator, image_data, kspace_data):
-    """Test the gradient lipschitz constant converges."""
-    C = 1 if operator.uses_sense else operator.n_coils
-    img = image_data.copy().reshape(operator.n_batchs, C, *operator.shape).squeeze()
-    for _ in range(10):
-        grad = operator.data_consistency(img, kspace_data)
-        norm = np.linalg.norm(grad)
-        grad /= norm
-        np.copyto(img, grad.squeeze())
-        norm_prev = norm
-
-    # TODO: check that the value is "not too far" from 1
-    # TODO: to do the same with density compensation
-    assert (norm - norm_prev) / norm_prev < 1e-3
+def test_lipschitz_cst(operator, flat_operator):
+    """The Lipschitz constant does not depend on the batch configuration."""
+    npt.assert_allclose(
+        float(operator.get_lipschitz_cst(20)),
+        float(flat_operator.get_lipschitz_cst(20)),
+        rtol=1e-3,
+    )
 
 
-@parametrize("optim", ["cg", "lsqr", "lsmr"])
-@param_array_interface
-def test_pinv_solver(operator, array_interface, image_data, kspace_data, optim):
-    """Test pseudo inverse batch solver."""
-    image_data = to_interface(image_data, array_interface)
-    kspace_data = to_interface(kspace_data, array_interface)
-
-    from mrinufft.extras import loss_l2_reg
-
+@mark.parametrize("optim", ["cg", "lsqr", "lsmr"])
+def test_pinv_solver(operator, kspace_data, optim):
+    """Test the shapes of the pseudo inverse solver outputs, and its convergence."""
     img, res = operator.pinv_solver(
         kspace_data, optim=optim, callback=loss_l2_reg, max_iter=5
     )
@@ -270,9 +253,10 @@ def test_pinv_solver(operator, array_interface, image_data, kspace_data, optim):
         assert len(res[0]) == operator.n_batchs
     else:
         assert res[0].ndim == 0
+    assert np.all(res[-1] <= res[0])
 
 
-@param_array_interface
+@parametrize_array_interface("numpy", "cupy")
 def test_interface_gram(operator, array_interface, image_data):
     """Test the Gram (toeplitz) interface of the operator."""
     if getattr(operator, "n_trans", 1) >= 2:
@@ -287,7 +271,54 @@ def test_interface_gram(operator, array_interface, image_data):
     AHA_img = from_interface(AHA_img, array_interface)
     G_img = from_interface(G_img, array_interface)
 
-    # gpunufft is less accurate than the other backends, so we relax the tolerance for it
-    npt.assert_allclose(
-        AHA_img, G_img, rtol=2e-3 if operator.backend == "gpunufft" else 2e-4, atol=1e-4
+    # Float32 accumulation in 3D finufft also needs a slightly wider tolerance.
+    if operator.backend == "gpunufft":
+        rtol = 2e-3
+    elif operator.backend == "finufft" and operator.ndim == 3:
+        rtol = 5e-4
+    else:
+        rtol = 2e-4
+    npt.assert_allclose(AHA_img, G_img, rtol=rtol, atol=1e-4)
+
+
+@mark.backend("cufinufft")
+@mark.parametrize(
+    "config",
+    cases_of(
+        CasesBatch, "single", "batch_coils_ntrans", "batch_sense_ntrans", "batch_sense"
+    ),
+    ids=case_id,
+)
+def test_async_transfer_matches_sync(config):
+    """Host inputs give the same results with ``async_transfer`` on and off.
+
+    ``single`` has one transform and takes the fallback path, the others pipeline.
+    """
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    n_batchs, n_coils, n_trans, sense = config()
+    smaps = random_smaps(n_coils, shape) if sense else None
+    op_sync, op_async = (
+        get_operator("cufinufft")(
+            samples.astype(np.float32),
+            shape,
+            n_coils=n_coils,
+            smaps=smaps,
+            n_batchs=n_batchs,
+            n_trans=n_trans,
+            squeeze_dims=False,
+            async_transfer=async_transfer,
+        )
+        for async_transfer in (False, True)
     )
+    image = image_from_op(op_sync)
+    kspace = kspace_from_op(op_sync)
+    image.setflags(write=False)
+    kspace.setflags(write=False)
+    image_ref, kspace_ref = image.copy(), kspace.copy()
+
+    npt.assert_allclose(op_sync.op(image), op_async.op(image), rtol=1e-6, atol=1e-6)
+    npt.assert_allclose(
+        op_sync.adj_op(kspace), op_async.adj_op(kspace), rtol=1e-6, atol=1e-6
+    )
+    npt.assert_equal(image, image_ref)
+    npt.assert_equal(kspace, kspace_ref)

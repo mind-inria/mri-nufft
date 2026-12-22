@@ -1,38 +1,94 @@
-"""Test for the stacked NUFFT operator.
+"""Test for the stacked NUFFT operators.
 
 The tests compares the stacked NUFFT (which uses FFT in the z-direction)
 and the fully 3D ones.
 """
 
 import numpy as np
-
 import numpy.testing as npt
-from pytest_cases import parametrize_with_cases, parametrize, fixture
+import pytest
+from pytest import fixture, mark
 
-from helpers import assert_correlate
-from mrinufft.operators.stacked import MRIStackedNUFFT, stacked2traj3d, traj3d2stacked
+from helpers import (
+    CasesTrajectories,
+    assert_adjoint,
+    case_id,
+    cases_of,
+    from_interface,
+    image_from_op,
+    kspace_from_op,
+    parametrize_array_interface,
+    to_interface,
+)
 from mrinufft import get_operator
-from case_trajectories import CasesTrajectories
+from mrinufft.operators.stacked import (
+    MRIStackedNUFFT,
+    MRIStackedNUFFTGPU,
+    stacked2traj3d,
+    traj3d2stacked,
+)
+
+
+@fixture(
+    scope="module",
+    params=[
+        pytest.param(
+            (MRIStackedNUFFT, "finufft"), marks=mark.backend("finufft"), id="finufft"
+        ),
+        pytest.param(
+            (MRIStackedNUFFTGPU, "cufinufft"),
+            marks=mark.backend("cufinufft"),
+            id="cufinufft-gpu",
+        ),
+    ],
+)
+def stacked_class(request):
+    """Stacked operator class and the backend of its 2D NUFFT."""
+    return request.param
+
+
+@fixture(
+    scope="module",
+    params=cases_of(CasesTrajectories, "random2D", "radial2D"),
+    ids=case_id,
+)
+def trajectory(request):
+    """Sampling pattern and image shape."""
+    return request.param()
+
+
+@fixture(
+    scope="module",
+    params=[(1, 1, False), (3, 4, False), (3, 4, True)],
+    ids=["single", "batch_coils", "batch_sense"],
+)
+def config(request):
+    """Number of batches, number of coils and SENSE."""
+    return request.param
+
+
+@fixture(scope="module", params=["full", "random_mask"])
+def z_index(request):
+    """Kind of z_index: all partitions or a random subset."""
+    return request.param
 
 
 @fixture(scope="module")
-@parametrize(
-    "n_batchs, n_coils, sense",
-    [(1, 1, False), (2, 3, False), (2, 3, True)],
-)
-@parametrize("z_index", ["random_mask"])
-@parametrize("backend", ["finufft"])
-@parametrize_with_cases("kspace_locs, shape", cases=CasesTrajectories.case_radial2D)
-def operator(request, backend, kspace_locs, shape, z_index, n_batchs, n_coils, sense):
+def operator(stacked_class, trajectory, config, z_index):
     """Initialize the stacked and non-stacked operators."""
-    shape3d = (*shape, shape[-1])  # add a 3rd dimension
+    cls, backend = stacked_class
+    kspace_locs, shape = trajectory
+    n_batchs, n_coils, sense = config
+    shape3d = (*shape, 14)  # a few partitions keep the 3D reference cheap
 
     if z_index == "full":
         z_index = np.arange(shape3d[-1])
+        z_index_ = z_index
     elif z_index == "random_mask":
-        z_index = np.random.choice(shape3d[-1], shape3d[-1] // 2, replace=False)
+        z_index = np.random.rand(shape3d[-1]) > 0.5
+        z_index_ = np.arange(shape3d[-1])[z_index]
 
-    kspace_locs3d = stacked2traj3d(kspace_locs, z_index, shape[-1])
+    kspace_locs3d = stacked2traj3d(kspace_locs, z_index_, shape3d[-1])
     # smaps support
     if sense:
         smaps = 1j * np.random.rand(n_coils, *shape3d)
@@ -49,7 +105,10 @@ def operator(request, backend, kspace_locs, shape, z_index, n_batchs, n_coils, s
         smaps=smaps,
     )
 
-    stacked = MRIStackedNUFFT(
+    extra = {}
+    if cls is MRIStackedNUFFTGPU:
+        extra["n_trans"] = 2 if n_coils > 1 else 1
+    stacked = cls(
         samples=kspace_locs,
         shape=shape3d,
         z_index=z_index,
@@ -57,6 +116,7 @@ def operator(request, backend, kspace_locs, shape, z_index, n_batchs, n_coils, s
         n_coils=n_coils,
         n_batchs=n_batchs,
         smaps=smaps,
+        **extra,
     )
     return stacked, ref
 
@@ -76,71 +136,49 @@ def ref_op(operator):
 @fixture(scope="module")
 def image_data(stacked_op):
     """Generate a random image."""
-    B, C = stacked_op.n_batchs, stacked_op.n_coils
-    if stacked_op.smaps is None:
-        img = np.random.randn(B, C, *stacked_op.shape).astype(stacked_op.cpx_dtype)
-    elif stacked_op.smaps is not None and stacked_op.n_coils > 1:
-        img = np.random.randn(B, *stacked_op.shape).astype(stacked_op.cpx_dtype)
-
-    img += 1j * np.random.randn(*img.shape).astype(stacked_op.cpx_dtype)
-    return img
+    return image_from_op(stacked_op)
 
 
 @fixture(scope="module")
 def kspace_data(stacked_op):
     """Generate a random kspace data."""
-    B, C = stacked_op.n_batchs, stacked_op.n_coils
-    kspace = (1j * np.random.randn(B, C, stacked_op.n_samples)).astype(
-        stacked_op.cpx_dtype
-    )
-    kspace += np.random.randn(B, C, stacked_op.n_samples).astype(stacked_op.cpx_dtype)
-    return kspace
+    return kspace_from_op(stacked_op)
 
 
-def test_stack_forward(operator, stacked_op, ref_op, image_data):
+@parametrize_array_interface("numpy", "cupy")
+def test_stack_forward(operator, array_interface, ref_op, stacked_op, image_data):
     """Compare the stack interface to the 3D NUFFT implementation."""
-    kspace_nufft = stacked_op.op(image_data).squeeze()
-    kspace_ref = ref_op.op(image_data).squeeze()
-    assert_correlate(kspace_nufft, kspace_ref)
+    image_data_ = to_interface(image_data, array_interface)
+    kspace_nufft_ = stacked_op.op(image_data_).squeeze()
+    kspace_ref_ = ref_op.op(image_data_).squeeze()
+    kspace_nufft = from_interface(kspace_nufft_, array_interface)
+    kspace_ref = from_interface(kspace_ref_, array_interface)
+    npt.assert_allclose(kspace_nufft, kspace_ref, atol=1e-4, rtol=1e-1)
 
 
-def test_stack_backward(operator, stacked_op, ref_op, kspace_data):
+@parametrize_array_interface("numpy", "cupy")
+def test_stack_backward(operator, array_interface, stacked_op, ref_op, kspace_data):
     """Compare the stack interface to the 3D NUFFT implementation."""
-    image_nufft = stacked_op.adj_op(kspace_data.copy()).squeeze()
-    image_ref = ref_op.adj_op(kspace_data.copy()).squeeze()
-
-    assert_correlate(image_nufft, image_ref)
-
-
-# def test_stack_auto_adjoint(operator, stacked_op, kspace_data, image_data):
-#     """Test the adjoint property of the stacked NUFFT operator."""
-#     kspace = stacked_op.op(image_data)
-#     image = stacked_op.adj_op(kspace_data)
-#     leftadjoint = np.vdot(image, image_data)
-#     rightadjoint = np.vdot(kspace, kspace_data)
-
-#     npt.assert_allclose(leftadjoint.conj(), rightadjoint, atol=1e-4, rtol=1e-4)
+    kspace_data_ = to_interface(kspace_data, array_interface)
+    image_nufft_ = stacked_op.adj_op(kspace_data_).squeeze()
+    image_ref_ = ref_op.adj_op(kspace_data_).squeeze()
+    image_nufft = from_interface(image_nufft_, array_interface)
+    image_ref = from_interface(image_ref_, array_interface)
+    npt.assert_allclose(image_nufft, image_ref, atol=1e-4, rtol=1e-1)
 
 
-def test_stacked2traj3d():
-    """Test the conversion from stacked to 3d trajectory."""
-    dimz = 64
-    traj2d = np.random.randn(100, 2)
-    z_index = np.random.choice(dimz, 20, replace=False)
-
-    traj3d = stacked2traj3d(traj2d, z_index, dimz)
-
-    traj2d, z_index2 = traj3d2stacked(traj3d, dimz)
-
-    npt.assert_allclose(traj2d, traj2d)
-    npt.assert_allclose(z_index, z_index2)
+def test_stack_auto_adjoint(stacked_op):
+    """Test the adjoint property of the stacked NUFFT operator."""
+    assert_adjoint(stacked_op, n_draws=1, rtol=1e-4)
 
 
-def test_stack_reuse(operator, stacked_op):
-    """Test the reuse of the stacked operator."""
+def test_stack_reuse(stacked_op):
+    """The stacked operator can be built around an existing 2D operator."""
     nufft_2d = stacked_op.operator
-
-    reuse_op = MRIStackedNUFFT(
+    extra = {}
+    if isinstance(stacked_op, MRIStackedNUFFTGPU):
+        extra["n_trans"] = stacked_op.n_trans
+    reuse_op = type(stacked_op)(
         backend=nufft_2d,
         shape=stacked_op.shape,
         samples=stacked_op.samples,
@@ -148,5 +186,20 @@ def test_stack_reuse(operator, stacked_op):
         n_coils=stacked_op.n_coils,
         n_batchs=stacked_op.n_batchs,
         smaps=stacked_op.smaps,
+        **extra,
     )
     assert reuse_op.operator is nufft_2d
+
+
+def test_stacked2traj3d():
+    """Test the conversion from stacked to 3d trajectory."""
+    dimz = 64
+    traj2d = np.random.rand(100, 2) - 0.5
+    z_index = np.random.choice(dimz, 20, replace=False)
+
+    traj3d = stacked2traj3d(traj2d, z_index, dimz)
+
+    traj2d_back, z_index_back = traj3d2stacked(traj3d, dimz)
+
+    npt.assert_allclose(traj2d_back, traj2d)
+    npt.assert_allclose(z_index_back, z_index)

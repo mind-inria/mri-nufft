@@ -4,14 +4,19 @@
 """
 
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
 from tqdm.auto import tqdm
 
-from mrinufft._array_compat import CUPY_AVAILABLE, get_array_module, with_numpy_cupy
+from mrinufft._array_compat import (
+    CUPY_AVAILABLE,
+    ArrayT,
+    get_array_module,
+    with_numpy_cupy,
+)
 from mrinufft._utils import MethodRegister, _progressbar
 
 if TYPE_CHECKING:
@@ -50,7 +55,24 @@ NDArray:
 )
 
 
-register_optim = MethodRegister("optimizer", _optim_docs)
+class OptimMethod(Protocol):
+    """Signature shared by the least-squares solvers.
+
+    The callback results are returned alongside the solution when there are any.
+    """
+
+    def __call__(
+        self,
+        operator: FourierOperatorBase,
+        kspace_data: ArrayT,
+        *args: Any,
+        **kwargs: Any,
+    ) -> ArrayT | tuple[ArrayT, list[Any]]:
+        """Solve the least-squares problem ``operator(x) = kspace_data``."""
+        ...
+
+
+register_optim = MethodRegister[OptimMethod]("optimizer", _optim_docs)
 get_optimizer = register_optim.make_getter()
 
 
@@ -210,7 +232,9 @@ def loss_l2_AHreg(
     return norm_res
 
 
-def _sym_ortho(a: NDArray, b: NDArray) -> tuple[NDArray, NDArray, NDArray]:
+def _sym_ortho(
+    a: float | NDArray, b: float | NDArray
+) -> tuple[float | NDArray, float | NDArray, float | NDArray]:
     """
     Stable implementation of Givens rotation.
 
@@ -230,10 +254,10 @@ def _sym_ortho(a: NDArray, b: NDArray) -> tuple[NDArray, NDArray, NDArray]:
     """
     xp = get_array_module(a)
     if xp.any(b == 0):
-        return xp.sign(a), 0, abs(a)
+        return xp.sign(a), 0, xp.abs(a)
     elif xp.any(a == 0):
-        return 0, xp.sign(b), abs(b)
-    elif xp.any(abs(b) > abs(a)):
+        return 0, xp.sign(b), xp.abs(b)
+    elif xp.any(xp.abs(b) > xp.abs(a)):
         tau = a / b
         s = xp.sign(b) / xp.sqrt(1 + tau * tau)
         c = s * tau
@@ -327,6 +351,7 @@ def lsqr(
     u = kspace_data.copy()
     bnorm = norm_batched(u)
 
+    warm_start = x_init is not None or x0 is not None
     if x_init is None:
         if x0 is None:
             x_init = xp.zeros(operator.img_full_shape, dtype=operator.cpx_dtype)
@@ -339,8 +364,10 @@ def lsqr(
 
     beta = bnorm.copy()
 
-    if x0 is not None:
-        u -= operator.op(x0).reshape(operator.ksp_full_shape)
+    if warm_start:
+        # The iterations below accumulate on top of ``x_init``, so they must be
+        # driven by the residual of the warm start rather than by ``b``.
+        u -= operator.op(x).reshape(operator.ksp_full_shape)
         beta = norm_batched(u)
 
     if xp.all(beta) > 0:
@@ -352,6 +379,8 @@ def lsqr(
         alpha = xp.zeros(v.shape[0])
 
     if xp.any((alpha * beta) == 0):
+        if old_density is not None:
+            operator.density = old_density
         return x
 
     if xp.all(alpha) > 0:
@@ -488,10 +517,10 @@ def lsqr(
         progressbar.update()
     if operator.squeeze_dims:
         x = operator._safe_squeeze(x)
-    if callback_returns:
-        return x, callback_returns
     if old_density is not None:
         operator.density = old_density
+    if callback_returns:
+        return x, callback_returns
     return x
 
 
@@ -595,6 +624,7 @@ def lsmr(
 
     normb = norm_batched(u)
 
+    warm_start = x_init is not None or x0 is not None
     if x_init is None:
         if x0 is None:
             x_init = xp.zeros(operator.img_full_shape, dtype=operator.cpx_dtype)
@@ -607,7 +637,9 @@ def lsmr(
 
     beta = normb.copy()
 
-    if x0 is not None:
+    if warm_start:
+        # The iterations below accumulate on top of ``x_init``, so they must be
+        # driven by the residual of the warm start rather than by ``b``.
         u -= A(x)
         beta = norm_batched(u)
 
@@ -620,6 +652,8 @@ def lsmr(
         alpha = xp.zeros(v.shape[0])
 
     if xp.any((alpha * beta) == 0):
+        if old_density is not None:
+            operator.density = old_density
         return x
 
     if xp.all(alpha) > 0:
@@ -665,7 +699,6 @@ def lsmr(
     callback_returns = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-
         u *= -_bc_left(alpha, u)
         u += A(v)
         beta = norm_batched(u)
@@ -791,10 +824,10 @@ def lsmr(
 
     if operator.squeeze_dims:
         x = operator._safe_squeeze(x)
-    if callback_returns:
-        return x, callback_returns
     if old_density is not None:
         operator.density = old_density
+    if callback_returns:
+        return x, callback_returns
     return x
 
 
@@ -832,7 +865,7 @@ def cg(
     """
     lipschitz_cst = operator.get_lipschitz_cst()
     if operator.backend == "cufinufft":
-        lipschitz_cst = float(lipschitz_cst.get())
+        lipschitz_cst = float(lipschitz_cst.get())  # ty: ignore[missing-attribute]
     xp = get_array_module(kspace_data)
     old_density = None
     if operator.uses_density:

@@ -5,7 +5,7 @@ authors = [{name="Pierre-antoine Comby", email="pierre-antoine.comby@crans.org"}
 
 readme = "README.rst"
 dependencies = ["numpy>=2.2", "scipy>=1.13", "matplotlib>=3.9", "tqdm", "typing_extensions"]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 
 dynamic = ["version"]
 
@@ -24,19 +24,21 @@ finufft = ["finufft>=2.5.0"]
 sigpy = ["sigpy", "numba>=0.65"]
 pynfft = ["pynfft3"]
 ducc0 = ["ducc0>=0.40.0"]
+mlx-nufft = ["mlx-nufft>=0.3.3,<0.4; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 pynufft = ["pynufft"]
 # for easier test deployment
 pynufft-cpu = ["pynufft"]
 pynufft-gpu = ["pynufft"]
 
-io = ["pymapvbvd", "pypulseq"]
-extra = ["pymapvbvd", "scikit-image", "scikit-learn", "pywavelets", "osqp", "pyproximal"]
+io = ["turbotwix>=0.2.0", "pypulseq"]
+extra = ["turbotwix>=0.2.0", "scikit-image", "scikit-learn", "pywavelets", "osqp", "pyproximal"]
 autodiff = ["torch>=2.12.0","torchvision>=0.27.0", "deepinv>=0.4.0"]
+mrpro = ["mrpro"]
 
-test = ["pytest<8.0.0", "pytest-cov", "pytest-xdist", "pytest-sugar", "pytest-cases"]
+test = ["pytest>=8", "pytest-cov", "pytest-xdist", "pytest-sugar"]
 dev = ["black", "isort", "ruff"]
-doc = ["sphinx-book-theme","sphinx-copybutton", "sphinxcontrib-video", "sphinx-gallery", "matplotlib", "pooch", "ptwt", "brainweb-dl", "coverage", "fastmri"]
+doc = ["sphinx-book-theme","sphinx-copybutton", "sphinx-design", "sphinxcontrib-video", "sphinx-gallery", "matplotlib", "pooch", "ptwt", "brainweb-dl", "coverage", "fastmri"]
 # pooch is for scipy.datasets
 
 [build-system]
@@ -83,10 +85,13 @@ ignore = [
 "B028", # No explicit stacklevel keyword argument found
 "F401", # Using ``try: import ... except:`` is nice.
 ]
+
 [tool.ruff.lint.per-file-ignores]
 "examples/**" = ["D", "E731"]
 "tutorials/**" = ["D", "E731"]
-"__init__.py" = ["E402"] # ignore module order
+"tests/**" = ["D"]
+"src/mrinufft/trajectories/__init__.py" = ["E402"] # ignore module order
+
 [tool.ruff.lint.pydocstyle]
 convention="numpy"
 
@@ -98,16 +103,20 @@ minversion = "6.0"
 norecursedirs = ["tests/helpers"]
 testpaths=["tests"]
 
-[tool.pylsp-mypy]
-enabled = false
-live_mode = false
+[tool.ty.src]
+include = ["src"]
 
-[tool.mypy]
-ignore_missing_imports = true
-
-[tool.pyright]
-reportPossiblyUnboundVariable = false
-typeCheckingMode = "basic"
-reportOptionalSubscript = false
-reportOptionalMemberAccess = false
-
+[tool.ty.analysis]
+# Optional backends that cannot be installed everywhere (platform/CUDA-bound,
+# or compiled modules without stubs). Anything not listed must resolve.
+allowed-unresolved-imports = [
+    "tensorflow.**",
+    "tensorflow_mri.**",
+    "tensorflow_nufft.**",
+    "gpuNUFFT.**",
+    "ducc0",
+    "mlx_nufft.**",
+    "mrpro.**",
+    "pyNFFT3.**",
+    "brainweb_dl.**",  # documentation extra only
+]

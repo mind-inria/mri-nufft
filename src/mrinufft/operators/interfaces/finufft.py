@@ -1,6 +1,7 @@
 """Finufft interface."""
 
 import numpy as np
+from numpy.typing import NDArray
 
 from mrinufft._utils import proper_trajectory
 from mrinufft.operators.base import (
@@ -13,11 +14,20 @@ from mrinufft._array_compat import _array_to_numpy
 FINUFFT_AVAILABLE = True
 try:
     import finufft
+    from packaging.version import Version
     from finufft._interfaces import Plan
 except ImportError:
     FINUFFT_AVAILABLE = False
 
 DTYPE_R2C = {"float32": "complex64", "float64": "complex128"}
+
+
+def _compat_opts(kwargs):
+    """Add the options needed by the installed finufft version."""
+    if Version(finufft.__version__).release >= (2, 6):
+        # The default eps is flagged as unachievable in single precision.
+        return {"allow_tol_too_small": 1, "showwarn": 0, **kwargs}
+    return kwargs
 
 
 class RawFinufftPlan:
@@ -37,23 +47,20 @@ class RawFinufftPlan:
         self.n_trans = n_trans
         self.n_samples = len(samples)
 
-        if finufft.__version__ >= "2.6.0":
-            kwargs["allow_eps_too_small"] = 1
-
         self.plan = Plan(
             2,
             self.shape,
             self.n_trans,
             self.eps,
             dtype=DTYPE_R2C[str(samples.dtype)],
-            **kwargs,
+            **_compat_opts(kwargs),
         )
         self.grad_plan: Plan
 
         self._set_pts(samples)
 
     def _set_pts(self, samples, typ=2):
-        fpts_axes = [None, None, None]
+        fpts_axes: list[NDArray | None] = [None, None, None]
         for i in range(self.ndim):
             fpts_axes[i] = np.array(samples[:, i], dtype=samples.dtype)
         if typ == 2:
@@ -112,6 +119,7 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
     backend = "finufft"
     available = FINUFFT_AVAILABLE
     autograd_available = True
+    raw_plan_class = RawFinufftPlan
 
     def __init__(
         self,
@@ -127,7 +135,7 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
     ):
         samples = _array_to_numpy(proper_trajectory(samples, normalize="pi"))
         samples = np.asarray(samples, order="F")
-        raw_op = RawFinufftPlan(
+        raw_op = self.raw_plan_class(
             samples,
             shape,
             n_trans=n_trans,
@@ -188,7 +196,7 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
             self.raw_op.eps,
             dtype=DTYPE_R2C[str(self.samples.dtype)],
             isign=1,
-            **kwargs,
+            **_compat_opts(kwargs),
         )
         self.raw_op._set_pts(typ="grad", samples=self.samples)
 
@@ -218,16 +226,16 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
             Whether to normalize the density compensation.
             We normalize such that the energy of PSF = 1
         """
-        if FINUFFT_AVAILABLE is False:
+        if not cls.available:
             raise ValueError(
-                "finufft is not available, cannot estimate the density compensation"
+                f"{cls.backend} is not available, cannot estimate the "
+                "density compensation"
             )
-        grid_op = MRIfinufft(
+        grid_op = cls(
             samples=kspace_loc,
             shape=volume_shape,
             upsampfac=osf,
             spreadinterponly=1,
-            spread_kerevalmeth=0,
             **kwargs,
         )
         density_comp = np.ones(kspace_loc.shape[0], dtype=grid_op.cpx_dtype)
@@ -238,7 +246,7 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
                 ).squeeze()
             )
         if normalize:
-            test_op = MRIfinufft(samples=kspace_loc, shape=volume_shape, **kwargs)
+            test_op = cls(samples=kspace_loc, shape=volume_shape, **kwargs)
             test_im = np.ones(volume_shape, dtype=test_op.cpx_dtype)
             test_im_recon = test_op.adj_op(density_comp * test_op.op(test_im))
             density_comp /= np.mean(np.abs(test_im_recon))
