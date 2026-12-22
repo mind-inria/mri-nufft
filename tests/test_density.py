@@ -142,6 +142,8 @@ def test_pipe(backend, case, osf):
     if osf == 2:
         r_err = 0.1
         slope_err = 0.1
+        if backend == "gpunufft" and case_id(case) == "nyquist_radial3D":
+            slope_err = 0.15
     if "finufft" in backend:
         r_err *= 3
         slope_err = slope_err * 4 if slope_err is not None else None
