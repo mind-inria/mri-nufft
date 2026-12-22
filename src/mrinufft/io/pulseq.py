@@ -6,8 +6,9 @@ facilitate the integration of arbitrary k-space trajectories into Pulseq
 sequences. Requires the `pypulseq` package to be installed.
 """
 
-import warnings
+import logging
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -18,14 +19,28 @@ from mrinufft.trajectories.utils import (
     convert_trajectory_to_gradients,
 )
 
-from mrinufft.trajectories.gradients import get_prephasors_and_spoilers
+from mrinufft.trajectories.gradients import (
+    GradientSolver,
+    get_prephasors_and_spoilers,
+)
 
-PULSEQ_AVAILABLE = True
-try:
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
     import pypulseq as pp
-except ImportError:
-    PULSEQ_AVAILABLE = False
-    pp = None
+
+
+def _import_pypulseq():
+    # pypulseq imports matplotlib, which is slow: import it only where it is used.
+    try:
+        import pypulseq
+    except ImportError as exc:
+        raise ImportError(
+            "The `pypulseq` package is required for this function. "
+            "Please install it via `pip install pypulseq` or "
+            "`pip install mri-nufft[io]`."
+        ) from exc
+    return pypulseq
 
 
 def read_pulseq_traj(
@@ -57,12 +72,7 @@ def read_pulseq_traj(
         The acquisition parameters extracted from the sequence.
 
     """
-    if not PULSEQ_AVAILABLE:
-        raise ImportError(
-            "The `pypulseq` package is required for this function. "
-            "Please install it via `pip install pypulseq` or "
-            "`pip install mri-nufft[io]`."
-        )
+    pp = _import_pypulseq()
     if not isinstance(seq, pp.Sequence):
         filename = seq
         seq = pp.Sequence()
@@ -93,16 +103,21 @@ def read_pulseq_traj(
         kspace_shots.append(kspace_adc[:, idx_next:].T)  # add remaining gradients.
     # convert to KMAX standard.
     #
+    # pypulseq annotates definitions as ``str`` and system limits as
+    # ``float | None``; here they hold the parsed lists / floats.
+    fov: Any = seq.get_definition("FOV")
+    img_size: Any = seq.get_definition("ImgSize")
+    system: Any = seq.system
     acq = Acquisition(
-        fov=seq.get_definition("FOV"),
-        img_size=seq.get_definition("ImgSize"),
-        adc_dwell_time=seq.system.adc_raster_time,
+        fov=fov,
+        img_size=img_size,
+        adc_dwell_time=system.adc_raster_time,
         hardware=Hardware(
-            grad_raster_time=seq.system.grad_raster_time,
-            gmax=seq.system.max_grad / 1e3,  # FIXME: assumes mT/m in pulseq
-            smax=seq.system.max_slew,
+            grad_raster_time=system.grad_raster_time,
+            gmax=system.max_grad / 1e3,  # FIXME: assumes mT/m in pulseq
+            smax=system.max_slew,
         ),
-        gamma=seq.system.gamma / (2 * np.pi),
+        gamma=system.gamma / (2 * np.pi),
     )
     kspace_shots = np.ascontiguousarray(kspace_shots)
     return kspace_shots, seq.definitions, acq
@@ -114,7 +129,7 @@ def _check_timings(seq):
     if ok:
         return None
     else:
-        warnings.warn("Timing check failed. Error listing follows:" + str(error_report))
+        logger.warning("Timing check failed. Error listing follows: %s", error_report)
 
 
 def _acq2opts(acq: Acquisition) -> "pp.Opts":
@@ -130,12 +145,7 @@ def _acq2opts(acq: Acquisition) -> "pp.Opts":
     pp.Opts
         The corresponding pypulseq Opts object.
     """
-    if not PULSEQ_AVAILABLE:
-        raise ImportError(
-            "The `pypulseq` package is required for this function. "
-            "Please install it via `pip install pypulseq` or "
-            "`pip install mri-nufft[io]`."
-        )
+    pp = _import_pypulseq()
     system = pp.Opts(
         max_grad=acq.gmax * 1e3,  # convert to mT/m
         grad_unit="mT/m",
@@ -158,7 +168,7 @@ def pulseq_gre(
     rf_spoiling_inc: float = 0.0,
     grad_spoil_factor: float = 2.0,
     acq: Acquisition | None = None,
-    connect_method: str = "auto",
+    connect_method: GradientSolver = "auto",
 ):
     """Create a Pulseq 3D-GRE sequence for arbitrary trajectories.
 
@@ -204,10 +214,9 @@ def pulseq_gre(
     1. RF pulse
     2. Delay to sync TE
     3. Gradients plays: The gradients consist in a prewind to the first point
-    of the trajectory, the trajectory itself, and a rewind to the edge of
-    k-space.
-    3bis. The ADC is opened on the trajectory points (ignoring the prewind and
-    rewinds parts)
+       of the trajectory, the trajectory itself, and a rewind to the edge of
+       k-space. The ADC is opened on the trajectory points (ignoring the
+       prewind and rewind parts).
     4. Gradient spoilers
     5. Delay to sync the next TR
 
@@ -221,12 +230,7 @@ def pulseq_gre(
     pp.Sequence
         A Pulseq sequence object with the specified arbitrary gradient waveform.
     """
-    if not PULSEQ_AVAILABLE:
-        raise ImportError(
-            "The `pypulseq` package is required for this function. "
-            "Please install it via `pip install pypulseq` "
-            "or `pip install mri-nufft[io]`."
-        )
+    pp = _import_pypulseq()
 
     acq = acq or Acquisition.default
 
@@ -279,7 +283,7 @@ def pulseq_gre(
     traj_length = full_grads.shape[1] - skip_start - skip_end + 1
     shot_duration = system.grad_raster_time * traj_length  # in seconds
     adc = pp.make_adc(
-        num_samples=traj_length * system.grad_raster_time // system.adc_raster_time,
+        num_samples=round(shot_duration / system.adc_raster_time),
         system=system,
         # duration=shot_duration,
         dwell=system.adc_raster_time,

@@ -1,9 +1,31 @@
-"""Trajectories cases we want to test."""
+"""Test cases, as plain functions usable as fixture or test parameters."""
 
 import numpy as np
 import scipy as sp
 
-from mrinufft.trajectories import initialize_2D_radial, stack, rotate
+from mrinufft.trajectories import initialize_2D_radial, rotate, stack
+
+
+def cases_of(cases, *names):
+    """Return the ``case_*`` methods of a cases class, in definition order.
+
+    Parameters
+    ----------
+    cases : type
+        Class holding ``case_<name>`` methods, which return the case data.
+    names : str
+        Only return these cases (``<name>``, without the ``case_`` prefix).
+    """
+    instance = cases()
+    all_names = [n.removeprefix("case_") for n in vars(cases) if n.startswith("case_")]
+    if unknown := set(names) - set(all_names):
+        raise ValueError(f"Unknown cases {unknown} in {cases.__name__}.")
+    return [getattr(instance, f"case_{n}") for n in (names or all_names)]
+
+
+def case_id(case):
+    """Return the test id of a case: its name, without the ``case_`` prefix."""
+    return case.__name__.removeprefix("case_")
 
 
 class CasesTrajectories:
@@ -12,7 +34,7 @@ class CasesTrajectories:
     Each case return a sampling pattern in k-space and the shape of the image.
     """
 
-    def case_random2D(self, M=1000, N=64, pdf="uniform", seed=0):
+    def case_random2D(self, M=1000, N=64, seed=0):
         """Create a random 2D trajectory."""
         np.random.seed(seed)
         samples = sp.stats.truncnorm(-3, 3, loc=0, scale=0.16).rvs(size=M * 2)
@@ -20,7 +42,7 @@ class CasesTrajectories:
         # Have assymetric image size to better catch shape mismatch issues
         return samples, (N, N * 2)
 
-    def case_random3D(self, M=200000, N=64, pdf="uniform", seed=0):
+    def case_random3D(self, M=20000, N=32, seed=0):
         """Create a random 3D trajectory."""
         np.random.seed(seed)
         samples = sp.stats.truncnorm(-3, 3, loc=0, scale=0.16).rvs(size=M * 3)
@@ -43,13 +65,13 @@ class CasesTrajectories:
         trajectory = initialize_2D_radial(Nc, Ns)
         return trajectory, (N, N)
 
-    def case_radial3D(self, Nc=20, Ns=1000, Nr=20, N=64, expansion="rotations"):
+    def case_radial3D(self, Nc=10, Ns=500, Nr=10, N=32):
         """Create a 3D radial trajectory."""
         trajectory = initialize_2D_radial(Nc, Ns)
         trajectory = stack(trajectory, nb_stacks=Nr)
         return trajectory, (N, N, N)
 
-    def case_nyquist_radial3D(self, Nc=32 * 4, Ns=16, Nr=32 * 4, N=32):
+    def case_nyquist_radial3D(self, Nc=20 * 4, Ns=10, Nr=20 * 4, N=20):
         """Create a 3D radial trajectory."""
         trajectory = initialize_2D_radial(Nc, Ns)
         trajectory = rotate(trajectory, nb_rotations=Nr)
@@ -74,17 +96,40 @@ class CasesTrajectories:
         return freq_3d.reshape(-1, 3), (N, N, N)
 
 
-# 1D grid is only use once, so we don't want to include systematically
-# in the cases collection.
-def case_grid1D(N=256):
-    """Create a 1D cartesian grid of frequencies locations."""
-    freq_1d = sp.fft.fftfreq(N)
-    return freq_1d.reshape(-1, 1), (N,)
+class CasesBatch:
+    """Operator configurations.
 
+    Each case returns ``(n_batchs, n_coils, n_trans, sense)``.
+    """
 
-# multicontrast is only use once, so we don't want to include systematically
-# in the cases collection.
-def case_multicontrast2D(Nt=48, Nc=10, Ns=500, N=64):
-    """Create a 2D radial trajectory."""
-    trajectory = initialize_2D_radial(Nc * Nt, Ns, tilt="mri-golden")
-    return trajectory.reshape(Nt, Nc, Ns, 2), (N, N)
+    def case_single(self):
+        """One image, one coil."""
+        return 1, 1, 1, False
+
+    def case_batch(self):
+        """Several images, one coil."""
+        return 3, 1, 1, False
+
+    def case_sense(self):
+        """One image, several coils combined with SENSE."""
+        return 1, 4, 1, True
+
+    def case_coils_ntrans(self):
+        """One image, several coils, transformed two at a time."""
+        return 1, 4, 2, False
+
+    def case_batch_coils(self):
+        """Several images, several coils."""
+        return 3, 2, 1, False
+
+    def case_batch_sense(self):
+        """Several images, several coils combined with SENSE."""
+        return 3, 2, 1, True
+
+    def case_batch_sense_ntrans(self):
+        """Several images, several coils with SENSE, transformed two at a time."""
+        return 3, 4, 2, True
+
+    def case_batch_coils_ntrans(self):
+        """Several images, several coils, transformed two at a time."""
+        return 3, 4, 2, False

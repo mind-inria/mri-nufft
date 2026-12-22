@@ -1,5 +1,7 @@
 """Tensorflow MRI Nufft Operators."""
 
+from functools import cached_property
+
 import numpy as np
 
 from mrinufft.operators.base import FourierOperatorBase
@@ -93,7 +95,7 @@ class MRITensorflowNUFFT(FourierOperatorBase):
             fft_direction="forward",
             tol=self.eps,
         )
-        coeff /= self.norm_factor
+        coeff *= self.inv_norm_factor
         return coeff
 
     @with_tensorflow
@@ -122,16 +124,22 @@ class MRITensorflowNUFFT(FourierOperatorBase):
             fft_direction="backward",
             tol=self.eps,
         )
-        img /= self.norm_factor
+        img *= self.inv_norm_factor
         if self.uses_sense:
             return tf.math.reduce_sum(img * tf.math.conj(self.smaps), axis=0)
         else:
             return img
 
-    @property
+    @cached_property
     def norm_factor(self):
         """Norm factor of the operator."""
         return np.sqrt(np.prod(self.shape) * 2 ** len(self.shape))
+
+    def _op(self, image, coeffs):
+        raise NotImplementedError("tensorflow backend only implements op().")
+
+    def _adj_op(self, coeffs, image):
+        raise NotImplementedError("tensorflow backend only implements adj_op().")
 
     @with_tensorflow
     def data_consistency(self, image_data, obs_data):

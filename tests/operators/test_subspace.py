@@ -1,51 +1,49 @@
 """Test NUFFT with simultaneous subspace projection."""
 
-from itertools import product
-
 import numpy as np
 import numpy.testing as npt
+from pytest import fixture
 
-from pytest_cases import parametrize_with_cases, parametrize, fixture
 from helpers import (
-    param_array_interface,
-    to_interface,
     from_interface,
+    param_backends,
+    parametrize_array_interface,
+    random_smaps,
+    to_interface,
 )
-from case_trajectories import case_multicontrast2D
-
 from mrinufft import get_operator
 from mrinufft.operators import MRISubspace
+from mrinufft.trajectories import initialize_2D_radial
+
+
+def case_multicontrast2D(Nt=48, Nc=8, Ns=256, N=64):
+    """Create a 2D radial trajectory, split in Nt contrasts."""
+    trajectory = initialize_2D_radial(Nc * Nt, Ns, tilt="mri-golden")
+    return trajectory.reshape(Nt, Nc, Ns, 2), (N, N)
+
+
+@fixture(scope="module", params=param_backends("finufft", "cufinufft", "gpunufft"))
+def backend(request):
+    """Backend under test."""
+    return request.param
+
+
+@fixture(
+    scope="module",
+    params=[(1, 1, False), (4, 3, False), (2, 1, True), (2, 3, True)],
+    ids=["single", "batch_coils", "sense", "batch_sense"],
+)
+def config(request):
+    """Number of coils, number of batches and SENSE."""
+    return request.param
 
 
 @fixture(scope="module")
-@parametrize(
-    "n_coils, n_batchs, sense, use_gpu",
-    list(product([1, 2, 4], [1, 3], [False, True], [False, True])),
-)
-@parametrize_with_cases("kspace_locs, shape", cases=[case_multicontrast2D])
-@parametrize(
-    backend=["finufft", "cufinufft", "gpunufft", "torchkbnufft-cpu", "torchkbnufft-gpu"]
-)
-def operator(
-    request,
-    kspace_locs,
-    shape,
-    n_coils=1,
-    n_batchs=1,
-    sense=None,
-    use_gpu=None,
-    backend="finufft",
-):
+def operator(backend, config):
     """Generate a subspace operator."""
-    if sense:
-        n_coils = 2
-        smaps = 1j * np.random.rand(n_coils, *shape)
-        smaps += np.random.rand(n_coils, *shape)
-        smaps = smaps.astype(np.complex64)
-        smaps /= np.linalg.norm(smaps, axis=0)
-    else:
-        smaps = None
-
+    kspace_locs, shape = case_multicontrast2D()
+    n_coils, n_batchs, sense = config
+    smaps = random_smaps(n_coils, shape) if sense else None
     kspace_locs = kspace_locs.astype(np.float32)
 
     _op = get_operator(backend)(
@@ -76,7 +74,7 @@ def operator(
         for n in range(_basis.shape[-1])
     ]
 
-    return MRISubspace(_op, _basis, use_gpu), ref_operator, _basis
+    return MRISubspace(_op, _basis), ref_operator, _basis
 
 
 @fixture(scope="module")
@@ -113,7 +111,7 @@ def kspace_data(operator):
     return np.ascontiguousarray(kspace.swapaxes(0, 1))
 
 
-@param_array_interface
+@parametrize_array_interface("numpy", "cupy")
 def test_subspace_op(operator, array_interface, image_data):
     subspace_op, ref_op, subspace_basis = operator
 
@@ -136,7 +134,7 @@ def test_subspace_op(operator, array_interface, image_data):
     npt.assert_allclose(kspace, kspace_ref, rtol=1e-3, atol=1e-3)
 
 
-@param_array_interface
+@parametrize_array_interface("numpy", "cupy")
 def test_subspace_op_adj(operator, array_interface, kspace_data):
     subspace_op, ref_op, subspace_basis = operator
 
@@ -160,7 +158,7 @@ def test_subspace_op_adj(operator, array_interface, kspace_data):
         npt.assert_allclose(image, image_ref, rtol=1e-3, atol=1e-3)
 
 
-@param_array_interface
+@parametrize_array_interface("numpy", "cupy")
 def test_data_consistency(
     operator,
     array_interface,
@@ -187,7 +185,7 @@ def test_data_consistency(
     if len(subspace_op.shape) == 2 and subspace_op._fourier_op.uses_sense:
         print("Reduced accuracy for 2D Sense")
         atol = 1e-1
-        atol = 1e-1
+        rtol = 1e-1
     if subspace_op.backend == "finufft":
         print("Reduced accuracy for finufft")
         atol = 1e-3

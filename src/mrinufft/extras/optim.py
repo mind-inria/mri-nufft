@@ -4,14 +4,19 @@
 """
 
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
 from tqdm.auto import tqdm
 
-from mrinufft._array_compat import CUPY_AVAILABLE, get_array_module, with_numpy_cupy
+from mrinufft._array_compat import (
+    CUPY_AVAILABLE,
+    ArrayT,
+    get_array_module,
+    with_numpy_cupy,
+)
 from mrinufft._utils import MethodRegister, _progressbar
 
 if TYPE_CHECKING:
@@ -22,13 +27,13 @@ _optim_docs = dict(
 nufft: FourierOperatorBase
     The NUFFT operator representing the forward model.
 kspace_data: NDArray
-    The right-hand side vector (`kspace` data). Shape is typically (n_batchs,
-    n_coils, n_samples).
+    The right-hand side vector. Shape is typically ``(n_batchs,
+    n_coils, n_samples)``.
 damp: float, optional
     Damping (regularization) parameter. Default is 0.0 (no regularization).
 x0: NDArray or None, optional
-    Damping vector. If None, uses zero. Shape is typically (n_batchs, n_coils or 1,
-    *nufft.shape).
+    Damping vector. If None, uses zero. Shape is typically ``(n_batchs, n_coils or 1,
+    *nufft.shape)``.
 x_init: NDArray or None, optional
     Initial guess vector. If ommitted, default to x0. Must have same shape as x0.
 callback: Callable, optional
@@ -44,13 +49,30 @@ progressbar: bool, optional
 Returns
 -------
 NDArray:
-    Solution vector with shape (n_batchs, n_coils or 1, *nufft.shape), dtype and
+    Solution vector with shape ``(n_batchs, n_coils or 1, *nufft.shape)``, dtype and
     device matching input.
 """,
 )
 
 
-register_optim = MethodRegister("optimizer", _optim_docs)
+class OptimMethod(Protocol):
+    """Signature shared by the least-squares solvers.
+
+    The callback results are returned alongside the solution when there are any.
+    """
+
+    def __call__(
+        self,
+        operator: FourierOperatorBase,
+        kspace_data: ArrayT,
+        *args: Any,
+        **kwargs: Any,
+    ) -> ArrayT | tuple[ArrayT, list[Any]]:
+        """Solve the least-squares problem ``operator(x) = kspace_data``."""
+        ...
+
+
+register_optim = MethodRegister[OptimMethod]("optimizer", _optim_docs)
 get_optimizer = register_optim.make_getter()
 
 
@@ -210,7 +232,9 @@ def loss_l2_AHreg(
     return norm_res
 
 
-def _sym_ortho(a: NDArray, b: NDArray) -> tuple[NDArray, NDArray, NDArray]:
+def _sym_ortho(
+    a: float | NDArray, b: float | NDArray
+) -> tuple[float | NDArray, float | NDArray, float | NDArray]:
     """
     Stable implementation of Givens rotation.
 
@@ -230,10 +254,10 @@ def _sym_ortho(a: NDArray, b: NDArray) -> tuple[NDArray, NDArray, NDArray]:
     """
     xp = get_array_module(a)
     if xp.any(b == 0):
-        return xp.sign(a), 0, abs(a)
+        return xp.sign(a), 0, xp.abs(a)
     elif xp.any(a == 0):
-        return 0, xp.sign(b), abs(b)
-    elif xp.any(abs(b) > abs(a)):
+        return 0, xp.sign(b), xp.abs(b)
+    elif xp.any(xp.abs(b) > xp.abs(a)):
         tau = a / b
         s = xp.sign(b) / xp.sqrt(1 + tau * tau)
         c = s * tau
@@ -262,7 +286,10 @@ def lsqr(
     progressbar: bool | tqdm = True,
 ):
     r"""
-    Solve a general regularized linear least-squares problem using the LSQR algorithm.
+    Solve a regularized linear least-squares problem with the LSQR algorithm [1]_.
+
+    This implementation follows the numerically stable formulation described in
+    [2]_ and is adapted from the SciPy implementation [3]_.
 
     Solves problems of the form
 
@@ -272,14 +299,14 @@ def lsqr(
 
     Stop iterating if:
 
-    - numerical convergence is reached: :math:`\|Ax-b\| <= atol \|A\| * \|x\|
-      + btol * \|b\|`
+    - numerical convergence is reached:
+      :math:`\|Ax-b\| \leq atol \|A\| * \|x\| + btol * \|b\|`
     - estimation of the conditioning of the problem diverge: ``cond(A)>=conlim``
     - Maximum number of iteration reached.
 
     Parameters
     ----------
-    $base_params
+    ${base_params}
 
     atol : float, optional
         Stopping tolerance on the absolute error. Default is 1e-6.
@@ -289,17 +316,19 @@ def lsqr(
         Limit on condition number. Iteration stops if condition exceeds this
         value. Default is 1e8.
 
-    $returns
+    ${returns}
 
     References
     ----------
-    .. [1] Paige, C. C., & Saunders, M. A. (1982). LSQR: An algorithm for sparse
-           linear equations and sparse least squares. ACM Transactions on Mathematical
-           Software, 8(1), 43-71.
-    .. [2] S.-C. Choi, "Iterative Methods for Singular Linear Equations and
-           Least-Squares Problems", Dissertation,
-           http://www.stanford.edu/group/SOL/dissertations/sou-cheng-choi-thesis.pdf
-    .. [3] https://github.com/scipy/scipy/blob/v1.16.2/scipy/sparse/linalg/_isolve/lsqr.py
+    Paige, C. C., & Saunders, M. A. (1982). LSQR: An algorithm for sparse
+    linear equations and sparse least squares. ACM Transactions on Mathematical
+    Software, 8(1), 43-71.
+
+    S.-C. Choi, "Iterative Methods for Singular Linear Equations and
+    Least-Squares Problems", Dissertation,
+    http://www.stanford.edu/group/SOL/dissertations/sou-cheng-choi-thesis.pdf
+
+    https://github.com/scipy/scipy/blob/v1.16.2/scipy/sparse/linalg/_isolve/lsqr.py
     """
     xp = get_array_module(kspace_data)
     old_density = None
@@ -322,6 +351,7 @@ def lsqr(
     u = kspace_data.copy()
     bnorm = norm_batched(u)
 
+    warm_start = x_init is not None or x0 is not None
     if x_init is None:
         if x0 is None:
             x_init = xp.zeros(operator.img_full_shape, dtype=operator.cpx_dtype)
@@ -334,8 +364,10 @@ def lsqr(
 
     beta = bnorm.copy()
 
-    if x0 is not None:
-        u -= operator.op(x0).reshape(operator.ksp_full_shape)
+    if warm_start:
+        # The iterations below accumulate on top of ``x_init``, so they must be
+        # driven by the residual of the warm start rather than by ``b``.
+        u -= operator.op(x).reshape(operator.ksp_full_shape)
         beta = norm_batched(u)
 
     if xp.all(beta) > 0:
@@ -347,6 +379,8 @@ def lsqr(
         alpha = xp.zeros(v.shape[0])
 
     if xp.any((alpha * beta) == 0):
+        if old_density is not None:
+            operator.density = old_density
         return x
 
     if xp.all(alpha) > 0:
@@ -483,10 +517,10 @@ def lsqr(
         progressbar.update()
     if operator.squeeze_dims:
         x = operator._safe_squeeze(x)
-    if callback_returns:
-        return x, callback_returns
     if old_density is not None:
         operator.density = old_density
+    if callback_returns:
+        return x, callback_returns
     return x
 
 
@@ -506,23 +540,26 @@ def lsmr(
     progressbar: bool | tqdm = True,
 ):
     r"""
-    Solve a general regularized linear least-squares problem using the LSMR algorithm.
+    Solve a regularized linear least-squares problem with the LSMR algorithm [1]_.
+
+    See the reference LSMR software [2]_ for further details.
 
     Solves problems of the form
+
     .. math::
 
         \arg\min \|A x - b\|_2^2 + \gamma^2 \|x - x0\|_2^2
 
     Stop iterating if:
 
-    - numerical convergence is reached: :math:`\|Ax-b\| <= atol \|A\| * \|x\|
-      + btol * \|b\|`
+    - numerical convergence is reached:
+      :math:`\|Ax-b\| \leq  atol \|A\| * \|x\| + btol * \|b\|`
     - estimation of the conditioning of the problem diverge: ``cond(A)>=conlim``
     - Maximum number of iteration reached.
 
     Parameters
     ----------
-    $base_params
+    ${base_params}
 
     atol : float, optional
         Stopping tolerance on the absolute error. Default is 1e-6.
@@ -532,15 +569,7 @@ def lsmr(
         Limit on condition number. Iteration stops if condition exceeds this
         value. Default is 1e8.
 
-    $returns
-
-    References
-    ----------
-    .. [1] D. C.-L. Fong and M. A. Saunders,
-           "LSMR: An iterative algorithm for sparse least-squares problems",
-           SIAM J. Sci. Comput., vol. 33, pp. 2950-2971, 2011.
-           :arxiv:`1006.0758`
-    .. [2] LSMR Software, https://web.stanford.edu/group/SOL/software/lsmr/
+    ${returns}
 
     Notes
     -----
@@ -548,6 +577,15 @@ def lsmr(
       norm :math:`\|A^H(Ax-b)\|`, and is similar to the MINRES algorithm for
       least squares problems.
     - It usually converges faster than LSQR and can stop in fewer iterations.
+
+    References
+    ----------
+    D. C.-L. Fong and M. A. Saunders,
+    "LSMR: An iterative algorithm for sparse least-squares problems",
+    SIAM J. Sci. Comput., vol. 33, pp. 2950-2971, 2011.
+
+    LSMR Software, https://web.stanford.edu/group/SOL/software/lsmr/
+
     """
     xp = get_array_module(kspace_data)
     old_density = None
@@ -586,6 +624,7 @@ def lsmr(
 
     normb = norm_batched(u)
 
+    warm_start = x_init is not None or x0 is not None
     if x_init is None:
         if x0 is None:
             x_init = xp.zeros(operator.img_full_shape, dtype=operator.cpx_dtype)
@@ -598,7 +637,9 @@ def lsmr(
 
     beta = normb.copy()
 
-    if x0 is not None:
+    if warm_start:
+        # The iterations below accumulate on top of ``x_init``, so they must be
+        # driven by the residual of the warm start rather than by ``b``.
         u -= A(x)
         beta = norm_batched(u)
 
@@ -611,6 +652,8 @@ def lsmr(
         alpha = xp.zeros(v.shape[0])
 
     if xp.any((alpha * beta) == 0):
+        if old_density is not None:
+            operator.density = old_density
         return x
 
     if xp.all(alpha) > 0:
@@ -656,7 +699,6 @@ def lsmr(
     callback_returns = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-
         u *= -_bc_left(alpha, u)
         u += A(v)
         beta = norm_batched(u)
@@ -782,10 +824,10 @@ def lsmr(
 
     if operator.squeeze_dims:
         x = operator._safe_squeeze(x)
-    if callback_returns:
-        return x, callback_returns
     if old_density is not None:
         operator.density = old_density
+    if callback_returns:
+        return x, callback_returns
     return x
 
 
@@ -810,12 +852,12 @@ def cg(
 
     Parameters
     ----------
-    $base_params
+    ${base_params}
 
     tol: float
         Tolerance for converge check.
 
-    $returns
+    ${returns}
 
     References
     ----------
@@ -823,7 +865,7 @@ def cg(
     """
     lipschitz_cst = operator.get_lipschitz_cst()
     if operator.backend == "cufinufft":
-        lipschitz_cst = float(lipschitz_cst.get())
+        lipschitz_cst = float(lipschitz_cst.get())  # ty: ignore[missing-attribute]
     xp = get_array_module(kspace_data)
     old_density = None
     if operator.uses_density:

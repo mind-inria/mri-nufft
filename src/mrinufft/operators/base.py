@@ -9,30 +9,36 @@ from https://github.com/CEA-COSMIC/pysap-mri
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from functools import partial
+from functools import partial, cached_property
 from contextlib import contextmanager
 from typing import ClassVar, Literal, overload, Any, TYPE_CHECKING
 from collections.abc import Callable
+import logging
 import numpy as np
 from numpy.typing import NDArray
 import warnings
 
 from mrinufft._array_compat import (
+    Array,
+    ArrayT,
     with_numpy,
     with_numpy_cupy,
     get_array_module,
     AUTOGRAD_AVAILABLE,
     DEEPINV_AVAILABLE,
+    MRPRO_AVAILABLE,
     CUPY_AVAILABLE,
     is_cuda_array,
     is_host_array,
     auto_cast,
+    _to_numpy_cupy,
 )
 from mrinufft.density import get_density
 from mrinufft.extras import get_smaps
 
 if TYPE_CHECKING:
-    from mrinufft.operators.autodiff import MRINufftAutoGrad, DeepInvPhyNufft
+    from mrinufft.operators.autodiff import MRINufftAutoGrad
+    from mrinufft.operators.outerfaces import DeepInvPhyNufft, MRProNUFFT
     from mrinufft.operators.stacked import MRIStackedNUFFT, MRIStackedNUFFTGPU
     from mrinufft.operators.off_resonance import MRIFourierCorrected
 
@@ -98,6 +104,11 @@ def get_operator(
 ):
     """Return an MRI Fourier operator interface using the correct backend.
 
+    .. tip::
+
+       Don't be scared of by the huge type signature, it is here to help IDEs
+       and linters to understand the return type of this function.
+
     Parameters
     ----------
     backend_name: str
@@ -120,6 +131,21 @@ def get_operator(
     Raises
     ------
     ValueError if the backend is not available.
+
+    Examples
+    --------
+    >>> from mrinufft import get_operator
+    # Return a constructor for the finufft backend with autograd support for data.
+    >>> nufftKlass = get_operator("finufft", wrt_data=True, wrt_traj=False)
+    # create an instance of this operator with the given samples and shape
+    >>> nufft = nufftKlass(samples, shape, density=True)
+
+
+    Alternatively, you can create an instance directly by passing the arguments to
+    ``get_operator``:
+
+    >>> nufft = get_operator("finufft", wrt_data=True, wrt_traj=False, samples=samples,\
+    shape=shape, density=True. ...)
     """
     available = True
     backend_name = backend_name.lower()
@@ -165,21 +191,26 @@ class FourierOperatorBase(ABC):
     """
 
     interfaces: dict[str, tuple[bool, type[FourierOperatorBase]]] = {}
-    autograd_available = False
+    autograd_available: bool = False
 
     backend: ClassVar[str]
     available: ClassVar[bool]
 
+    #: Backend-specific low-level NUFFT object, when the backend has one.
+    raw_op: Any
+
     def __init__(self, *args, **kwargs):
         if not self.available:
             raise RuntimeError(f"'{self.backend}' backend is not available.")
-        self._smaps = None
-        self._density = None
+        self._smaps: NDArray | None = None
+        self._density: NDArray[np.floating] | None = None
+        self._toeplitz_kernel: Array | None = None
         self._n_coils = 1
         self._n_batchs = 1
+        self.n_trans = 1
         self.squeeze_dims = False
 
-        self._density_method = None
+        self._density_method: Callable[..., NDArray] | None = None
         self._grad_wrt_data = False
         self._grad_wrt_traj = False
         self._grad_wrt_field_map = False
@@ -192,6 +223,11 @@ class FourierOperatorBase(ABC):
             available = available()
         if backend := getattr(cls, "backend", None):
             cls.interfaces[backend] = (available, cls)
+
+    @property
+    def log(self) -> logging.Logger:
+        """Logger for this operator instance, named after its defining module."""
+        return logging.getLogger(type(self).__module__)
 
     def check_shape(self, *, image=None, ksp=None):
         """
@@ -244,7 +280,7 @@ class FourierOperatorBase(ABC):
         return arr
 
     @abstractmethod
-    def op(self, data: NDArray) -> NDArray:
+    def op(self, data: ArrayT) -> ArrayT:
         """Compute operator transform.
 
         Parameters
@@ -260,7 +296,7 @@ class FourierOperatorBase(ABC):
         pass
 
     @abstractmethod
-    def adj_op(self, coeffs: NDArray) -> NDArray:
+    def adj_op(self, coeffs: ArrayT) -> ArrayT:
         """Compute adjoint operator transform.
 
         Parameters
@@ -275,13 +311,87 @@ class FourierOperatorBase(ABC):
         """
         pass
 
-    def data_consistency(self, image_data: NDArray, obs_data: NDArray) -> NDArray:
+    @abstractmethod
+    def _op(self, image: NDArray, coeffs: NDArray) -> None:
+        """Low level operator implementation."""
+
+    @abstractmethod
+    def _adj_op(self, coeffs: NDArray, image: NDArray) -> None:
+        """Low level adjoint operator implementation."""
+
+    @with_numpy_cupy
+    def gram_op(self, data: ArrayT, toeplitz: bool = True) -> ArrayT:
+        """Compute the Gram operator of the NUFFT.
+
+        Parameters
+        ----------
+        data: NDArray
+            Input data array.
+
+        toeplitz: bool, default True
+            If True, use the Toeplitz method to compute the Gram operator.
+            If False, compute it using the direct method.
+
+        Returns
+        -------
+        NDArray
+            Result of the Gram operator.
+        """
+        self.check_shape(image=data)
+        data = auto_cast(data, self.cpx_dtype)
+        if not toeplitz:
+            return self.adj_op(self.op(data))
+
+        if self.uses_sense:
+            ret = self._gram_op_sense(data)
+        else:
+            ret = self._gram_op_calibless(data)
+        return self._safe_squeeze(ret)
+
+    def _gram_op_sense(self, data):
+        """Compute the Gram operator with sensitivity maps."""
+        if self.smaps is None:
+            raise RuntimeError("SENSE path called without smaps.")
+        xp = get_array_module(data)
+        B, C, XYZ = self.n_batchs, self.n_coils, self.shape
+        data = data.reshape(B, *XYZ)
+        gram_img = xp.zeros((B, 1, *XYZ), dtype=self.cpx_dtype)
+        for b in range(B):
+            for c in range(C):
+                coil_smap = self.smaps[c].reshape(*XYZ)
+                img_coil = data[b] * coil_smap
+                gram_img_coil = self._gram_op_toeplitz_raw(img_coil)
+                gram_img[b] += coil_smap.conj() * gram_img_coil.reshape(*XYZ)
+        return gram_img
+
+    def _gram_op_calibless(self, data):
+        """Compute the Gram operator without sensitivity maps."""
+        ...
+        xp = get_array_module(data)
+        B, C, XYZ = self.n_batchs, self.n_coils, self.shape
+
+        dataf = data.reshape(B * C, *XYZ)
+        ret = xp.empty_like(dataf)  # every element is overwritten in the loop
+        for i in range(B * C):
+            ret[i] = self._gram_op_toeplitz_raw(dataf[i].reshape(*XYZ))
+        return ret.reshape(B, C, *XYZ)
+
+    def _gram_op_toeplitz_raw(self, data) -> NDArray:
+        from .toeplitz import apply_toeplitz_kernel
+
+        if self._toeplitz_kernel is None:
+            self.compute_toeplitz_kernel()
+        return apply_toeplitz_kernel(data, self._toeplitz_kernel)  # type: ignore
+
+    def data_consistency(self, image_data: ArrayT, obs_data: ArrayT) -> ArrayT:
         """Compute the gradient data consistency.
 
         This is the naive implementation using adj_op(op(x)-y).
         Specific backend can (and should!) implement a more efficient version.
         """
-        return self.adj_op(self.op(image_data) - obs_data)
+        # ty does not yet check the body once per ArrayT constraint.
+        residual = self.op(image_data) - obs_data
+        return self.adj_op(residual)  # ty: ignore[invalid-explicit-return]
 
     def with_off_resonance_correction(
         self,
@@ -297,6 +407,13 @@ class FourierOperatorBase(ABC):
         return MRIFourierCorrected(
             self, b0_map, readout_time, r2star_map, mask, interpolator
         )
+
+    def compute_toeplitz_kernel(self) -> Array:
+        """Compute the Toeplitz kernel and set it."""
+        from .toeplitz import compute_toeplitz_kernel
+
+        self._toeplitz_kernel = compute_toeplitz_kernel(self, self.density)
+        return self._toeplitz_kernel
 
     def compute_smaps(
         self,
@@ -315,19 +432,22 @@ class FourierOperatorBase(ABC):
             Note that this callable function should also hold the k-space data
             (use funtools.partial)
         """
-        kwargs = {}
+        # ty does not narrow the captures below precisely enough.
+        kwargs: dict[str, Any] = {}
+        method_: Callable[..., NDArray]
         match method:
             case None:
                 self.smaps = None
                 return
             case arr if is_host_array(arr) or (CUPY_AVAILABLE and is_cuda_array(arr)):
+                arr = _to_numpy_cupy([arr])[0][0]
                 self.smaps = arr.reshape(self.n_coils, *self.shape)
                 return
-            case {"name": str(name), **kwargs}:
+            case {"name": str(name), **kwargs}:  # ty: ignore[invalid-assignment]
                 method_ = get_smaps(name)
             case str():
                 method_ = get_smaps(method)
-            case method_ if callable(method_):
+            case method_ if callable(method_):  # ty: ignore[invalid-assignment]
                 pass
             case _:
                 raise ValueError(f"Unknown smaps method: {method}")
@@ -355,31 +475,9 @@ class FourierOperatorBase(ABC):
         - https://docs.cupy.dev/en/stable/reference/generated/cupyx.scipy.sparse.linalg.LinearOperator.html
         - https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.linalg.LinearOperator.html
         """
-        if cupy and not CUPY_AVAILABLE:
-            raise ValueError("cupy is not available")
-        elif cupy:
-            from cupyx.scipy.sparse.linalg import LinearOperator
-        else:
-            from scipy.sparse.linalg import LinearOperator
+        from mrinufft.operators.outerfaces import make_scipy_linop
 
-        linop = LinearOperator(
-            shape=(
-                self.n_batchs * self.n_coils * self.n_samples,
-                self.n_batchs
-                * (1 if self.uses_sense else self.n_coils)
-                * np.prod(self.shape),
-            ),
-            matvec=lambda x: self.op(  # type: ignore
-                x.reshape(
-                    self.n_batchs, (1 if self.uses_sense else self.n_coils), *self.shape
-                )
-            ).ravel(),
-            rmatvec=lambda x: self.adj_op(  # type: ignore
-                x.reshape(self.n_batchs, self.n_coils, self.n_samples)
-            ).ravel(),
-            dtype=self.cpx_dtype,
-        )
-        linop._nufft = self  # type: ignore
+        return make_scipy_linop(self, cupy=cupy)
 
     def make_deepinv_phy(self, *args, **kwargs) -> DeepInvPhyNufft:
         """Make a new DeepInv Physics with NUFFT operator.
@@ -418,12 +516,44 @@ class FourierOperatorBase(ABC):
         if not self.autograd_available:
             raise ValueError("Backend does not support auto-differentiation.")
 
-        from mrinufft.operators.autodiff import DeepInvPhyNufft
+        from mrinufft.operators.outerfaces import DeepInvPhyNufft
 
         viewed_as_real = kwargs.pop("viewed_as_real", False)
 
         autograd_nufft = self.make_autograd(*args, **kwargs)
         return DeepInvPhyNufft(autograd_nufft, viewed_as_real=viewed_as_real)
+
+    def make_mrpro(self) -> MRProNUFFT:
+        """Wrap this operator as an MRPro linear operator.
+
+        The operator accepts complex Torch tensors with image shape
+        ``(n_batchs, 1 if uses_sense else n_coils, *shape)`` and k-space
+        shape ``(n_batchs, n_coils, n_samples)``, even when ``squeeze_dims``
+        is enabled. MRPro supplies gradients with respect to the input data
+        using the adjoint; trajectory and sensitivity-map gradients are not
+        supported.
+
+        Density compensation must be disabled because a weighted adjoint is
+        not the mathematical adjoint of the forward operator. Moving the MRPro
+        wrapper to another device does not move the underlying NUFFT plan.
+
+        Returns
+        -------
+        mrpro.operators.LinearOperator
+            An MRPro operator exposing forward, adjoint, and composition.
+
+        Raises
+        ------
+        ImportError
+            If MRPro is not installed.
+        ValueError
+            If density compensation is enabled.
+        """
+        if not MRPRO_AVAILABLE:
+            raise ImportError("MRPro is required; install it with 'pip install mrpro'.")
+        from mrinufft.operators.outerfaces import MRProNUFFT
+
+        return MRProNUFFT(self)
 
     def make_autograd(
         self,
@@ -488,11 +618,12 @@ class FourierOperatorBase(ABC):
         `tensorflow`, `finufft`, `cufinufft`, `gpunufft`, `torchkbnufft-cpu`
         and `torchkbnufft-gpu`.
         """
-        kwargs = {}
-
+        # ty does not narrow the captures below precisely enough.
+        kwargs: dict[str, Any] = {}
+        method_: Callable[..., NDArray]
         match method:
             case arr if is_host_array(arr) or (CUPY_AVAILABLE and is_cuda_array(arr)):
-                self._density = arr
+                self._density = arr  # ty: ignore[invalid-assignment]
                 return
             case None | False:
                 self._density = None
@@ -500,13 +631,13 @@ class FourierOperatorBase(ABC):
             case True | "pipe":
                 method_ = get_density("pipe")
                 kwargs["backend"] = self.backend
-            case {"name": str(name), **kwargs}:
+            case {"name": str(name), **kwargs}:  # ty: ignore[invalid-assignment]
                 if name == "pipe" and "backend" not in kwargs:
                     kwargs["backend"] = self.backend
                 method_ = get_density(name)
             case str():
                 method_ = get_density(method)
-            case method_ if callable(method_):
+            case method_ if callable(method_):  # ty: ignore[invalid-assignment]
                 pass
             case _:
                 raise ValueError(f"Unknown density method: {method}")
@@ -541,12 +672,15 @@ class FourierOperatorBase(ABC):
         smaps = self.smaps
         squeeze_dims = self.squeeze_dims
 
+        # Iterate on n_trans independent images: the plans transform n_trans
+        # images per call, and with fewer the batched loops never run.
         self.smaps = None
-        self.n_coils = 1
+        self.n_coils = self.n_trans
         self.n_batchs = 1
         self.squeeze_dims = True
 
-        lipschitz_cst, _ = power_method(max_iter, self)
+        x = np.random.random((self.n_trans, *self.shape)).astype(self.cpx_dtype)
+        lipschitz_cst, _ = power_method(max_iter, self, x=x)
 
         # restore coil setup
         self.n_coils = n_coils
@@ -556,6 +690,24 @@ class FourierOperatorBase(ABC):
 
         return lipschitz_cst
 
+    @overload
+    def pinv_solver(
+        self,
+        kspace_data: ArrayT,
+        optim: str = "lsqr",
+        *,
+        callback: None = None,
+        **kwargs: Any,
+    ) -> ArrayT: ...
+    @overload
+    def pinv_solver(
+        self,
+        kspace_data: ArrayT,
+        optim: str = "lsqr",
+        *,
+        callback: Callable[..., Any],
+        **kwargs: Any,
+    ) -> tuple[ArrayT, list[Any]]: ...
     def pinv_solver(self, kspace_data, optim="lsqr", **kwargs):
         """
         Solves the linear system Ax = y.
@@ -658,7 +810,7 @@ class FourierOperatorBase(ABC):
             raise ValueError("Smaps should match image shape.")
         if C != self._n_coils:
             self._n_coils = C
-            warnings.warn("updating number of coils via Smaps.")
+            self.log.warning("updating number of coils via Smaps.")
         self._smaps = new_smaps
 
     @property
@@ -690,17 +842,15 @@ class FourierOperatorBase(ABC):
         return np.dtype(DTYPE_R2C[str(self.dtype)])
 
     @property
-    def samples(self) -> NDArray:
+    def samples(self) -> Array:
         """Return the samples used by the operator."""
         return self._samples
 
     @samples.setter
-    def samples(self, new_samples: NDArray[np.floating]):
+    def samples(self, new_samples: Array):
         self.update_samples(new_samples)
 
-    def update_samples(
-        self, new_samples: NDArray[np.floating], *, unsafe: bool = False
-    ):
+    def update_samples(self, new_samples: Array, *, unsafe: bool = False):
         """Update the samples of the NUFFT operator.
 
         Parameters
@@ -724,12 +874,23 @@ class FourierOperatorBase(ABC):
     @property
     def n_samples(self) -> int:
         """Return the number of samples used by the operator."""
-        return self._samples.shape[0]
+        return np.prod(self.samples.shape[:-1])
 
-    @property
-    def norm_factor(self) -> np.floating:
+    @cached_property
+    def norm_factor(self) -> float:
         """Normalization factor of the operator."""
-        return np.sqrt(np.prod(self.shape) * (2 ** len(self.shape)))
+        # A Python float, so that scaling float32 data does not promote it.
+        return float(np.sqrt(np.prod(self.shape) * (2 ** len(self.shape))))
+
+    @cached_property
+    def inv_norm_factor(self) -> float:
+        """Reciprocal of :attr:`norm_factor`, cached for the operator lifetime.
+
+        ``shape`` is fixed at construction, so the normalization is constant;
+        caching turns the per-call ``1 / norm_factor`` (a property recompute
+        plus a division) into a single stored reciprocal-multiply.
+        """
+        return 1.0 / self.norm_factor
 
     def __repr__(self):
         """Return info about the Fourier operator."""
@@ -782,6 +943,18 @@ class FourierOperatorSimple(FourierOperatorBase):
         An object implementing the NUFFT API. Ut should be responsible to compute a
         single type 1 /type 2 NUFFT.
     """
+
+    @cached_property
+    def _bc_chunks(self) -> np.ndarray:
+        """Precomputed ``(batch, coil)`` index chunks, one row per ``n_trans`` slice.
+
+        ``n_batchs``/``n_coils``/``n_trans`` are fixed for the operator's
+        lifetime, so the ``arange(B*C).reshape(-1, T)`` used to derive the
+        per-chunk coil/batch indices in the sense loops is computed once
+        instead of on every call.
+        """
+        B, C, T = self.n_batchs, self.n_coils, self.n_trans
+        return np.arange(B * C).reshape(-1, T)
 
     def __init__(
         self,
@@ -842,22 +1015,25 @@ class FourierOperatorSimple(FourierOperatorBase):
         # calibrationless or monocoil.
         else:
             ret = self._op_calibless(data, ksp)
-        ret /= self.norm_factor
+        ret *= self.inv_norm_factor
 
         ret = self._safe_squeeze(ret)
         return ret
 
     def _op_sense(self, data, ksp=None):
+        if self.smaps is None:
+            raise RuntimeError("SENSE path called without smaps.")
         T, B, C = self.n_trans, self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
         dataf = data.reshape((B, *XYZ))
         if ksp is None:
             xp = get_array_module(data)
             ksp = xp.empty((B * C, K), dtype=self.cpx_dtype)
+        chunks = self._bc_chunks
         for i in range(B * C // T):
-            idx_coils = np.arange(i * T, (i + 1) * T) % C
-            idx_batch = np.arange(i * T, (i + 1) * T) // C
-            coil_img = self.smaps[idx_coils].copy().reshape((T, *XYZ))
+            idx_coils = chunks[i] % C
+            idx_batch = chunks[i] // C
+            coil_img = self.smaps[idx_coils].reshape((T, *XYZ))
             coil_img *= dataf[idx_batch]
             self._op(coil_img, ksp[i * T : (i + 1) * T])
         ksp = ksp.reshape((B, C, K))
@@ -899,10 +1075,12 @@ class FourierOperatorSimple(FourierOperatorBase):
         # calibrationless or monocoil.
         else:
             ret = self._adj_op_calibless(coeffs, img)
-        ret /= self.norm_factor
+        ret *= self.inv_norm_factor
         return self._safe_squeeze(ret)
 
     def _adj_op_sense(self, coeffs, img=None):
+        if self.smaps is None:
+            raise RuntimeError("SENSE path called without smaps.")
         T, B, C = self.n_trans, self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
         xp = get_array_module(coeffs)
@@ -910,9 +1088,10 @@ class FourierOperatorSimple(FourierOperatorBase):
             img = xp.zeros((B, *XYZ), dtype=self.cpx_dtype)
         coeffs_flat = coeffs.reshape((B * C, K))
         img_batched = xp.zeros((T, *XYZ), dtype=self.cpx_dtype)
+        chunks = self._bc_chunks
         for i in range(B * C // T):
-            idx_coils = np.arange(i * T, (i + 1) * T) % C
-            idx_batch = np.arange(i * T, (i + 1) * T) // C
+            idx_coils = chunks[i] % C
+            idx_batch = chunks[i] // C
             self._adj_op(coeffs_flat[i * T : (i + 1) * T], img_batched)
             img_batched *= self.smaps[idx_coils].conj()
             for t, b in enumerate(idx_batch):
@@ -935,12 +1114,10 @@ class FourierOperatorSimple(FourierOperatorBase):
 
     def _adj_op(self, coeffs, image):
         if self.density is not None:
-            coeffs2 = coeffs.copy()
-            for i in range(self.n_trans):
-                coeffs2[i * self.n_samples : (i + 1) * self.n_samples] *= self.density
+            coeffs_ = coeffs * self.density
         else:
-            coeffs2 = coeffs
-        self.raw_op.adj_op(coeffs2, image)
+            coeffs_ = coeffs
+        self.raw_op.adj_op(coeffs_, image)
 
     def data_consistency(self, image_data, obs_data):
         """Compute the gradient data consistency.
@@ -962,6 +1139,8 @@ class FourierOperatorSimple(FourierOperatorBase):
         return self._safe_squeeze(self._grad_calibless(image_data, obs_data))
 
     def _grad_sense(self, image_data, obs_data):
+        if self.smaps is None:
+            raise RuntimeError("SENSE path called without smaps.")
         T, B, C = self.n_trans, self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
 
@@ -970,21 +1149,22 @@ class FourierOperatorSimple(FourierOperatorBase):
         obs_dataf = obs_data.reshape((B * C, K))
         grad = xp.zeros_like(dataf)
 
-        coil_img = xp.empty((T, *XYZ), dtype=self.cpx_dtype)
         coil_ksp = xp.empty((T, K), dtype=self.cpx_dtype)
+        inv_norm = self.inv_norm_factor
+        chunks = self._bc_chunks
         for i in range(B * C // T):
-            idx_coils = np.arange(i * T, (i + 1) * T) % C
-            idx_batch = np.arange(i * T, (i + 1) * T) // C
-            coil_img = self.smaps[idx_coils].copy().reshape((T, *XYZ))
+            idx_coils = chunks[i] % C
+            idx_batch = chunks[i] // C
+            coil_img = self.smaps[idx_coils].reshape((T, *XYZ))
             coil_img *= dataf[idx_batch]
             self._op(coil_img, coil_ksp)
-            coil_ksp /= self.norm_factor
+            coil_ksp *= inv_norm
             coil_ksp -= obs_dataf[i * T : (i + 1) * T]
             self._adj_op(coil_ksp, coil_img)
             coil_img *= self.smaps[idx_coils].conj()
             for t, b in enumerate(idx_batch):
                 grad[b] += coil_img[t]
-        grad /= self.norm_factor
+        grad *= inv_norm
         return grad.reshape(B, 1, *XYZ)
 
     def _grad_calibless(self, image_data, obs_data):
@@ -996,14 +1176,15 @@ class FourierOperatorSimple(FourierOperatorBase):
         obs_dataf = obs_data.reshape((B * C, K))
         grad = xp.empty_like(dataf)
         ksp = xp.empty((T, K), dtype=self.cpx_dtype)
+        inv_norm = self.inv_norm_factor
         for i in range(B * C // T):
             self._op(dataf[i * T : (i + 1) * T], ksp)
-            ksp /= self.norm_factor
+            ksp *= inv_norm
             ksp -= obs_dataf[i * T : (i + 1) * T]
-            if self.uses_density:
-                ksp *= self.density
+            # density compensation is already applied inside _adj_op; applying
+            # it again here would square it (see FourierOperatorSimple._adj_op).
             self._adj_op(ksp, grad[i * T : (i + 1) * T])
-        grad /= self.norm_factor
+        grad *= inv_norm
         return grad.reshape(B, C, *XYZ)
 
 
@@ -1052,7 +1233,7 @@ def power_method(
     def AHA(x):
         if isinstance(operator, Callable):
             return operator(x)
-        return operator.adj_op(operator.op(x))
+        return operator.gram_op(x, toeplitz=False)
 
     if norm_func is None:
         norm_func = np.linalg.norm

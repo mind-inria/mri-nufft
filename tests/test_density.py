@@ -2,13 +2,23 @@
 
 import numpy as np
 import numpy.testing as npt
-from pytest_cases import parametrize, parametrize_with_cases
+import pytest
+from pytest import mark
 
-from case_trajectories import CasesTrajectories
-from helpers import assert_correlate
-from mrinufft.density import cell_count, voronoi
+from helpers import (
+    CasesTrajectories,
+    assert_correlate,
+    case_id,
+    cases_of,
+    param_backends,
+)
+from mrinufft.density import cell_count, pipe, radial, voronoi
 from mrinufft.density.utils import _normalize_weights
 from mrinufft._utils import proper_trajectory
+from mrinufft.trajectories import (
+    initialize_2D_radial,
+    initialize_3D_phyllotaxis_radial,
+)
 
 
 def slow_cell_count2D(traj, shape, osf):
@@ -44,20 +54,105 @@ def radial_distance(traj, shape):
     return weights
 
 
-@parametrize("osf", [1, 1.25, 2])
-@parametrize_with_cases("traj, shape", cases=[CasesTrajectories.case_radial2D])
-def test_cell_count2D(traj, shape, osf):
+@mark.parametrize("osf", [1, 1.25, 2])
+def test_cell_count2D(osf):
     """Test the cell count method."""
+    traj, shape = CasesTrajectories().case_radial2D()
     count_ref = slow_cell_count2D(traj, shape, osf)
     count_real = cell_count(traj, shape, osf)
     npt.assert_allclose(count_real, count_ref, atol=1e-5)
 
 
-@parametrize_with_cases("traj, shape", cases=[CasesTrajectories.case_radial2D])
-def test_voronoi(traj, shape):
+def test_voronoi():
     """Test the voronoi method."""
+    traj, shape = CasesTrajectories().case_radial2D()
     result = voronoi(traj)
     distance = radial_distance(traj, shape)
     result = result / np.mean(result)
     distance = distance / np.mean(distance)
     assert_correlate(result, distance, slope=1)
+
+
+@mark.parametrize("in_out", [False, True])
+@mark.parametrize("Ns", [256, 257])
+@mark.parametrize(
+    "init, dim",
+    [(initialize_2D_radial, 2), (initialize_3D_phyllotaxis_radial, 3)],
+)
+def test_radial(init, dim, in_out, Ns):
+    """Test that radial weights follow the |k|^(d-1) isotropic profile."""
+    traj = init(64, Ns, in_out=in_out)
+    weights = radial(traj)
+    r = np.linalg.norm(proper_trajectory(traj, normalize="unit"), axis=-1)
+
+    assert weights.shape == (traj.shape[0] * traj.shape[1],)
+    assert np.all(weights > 0)
+    npt.assert_allclose(np.sum(weights), 1)
+    # Away from the center, the shell volume is proportional to r^(d-1).
+    far = r > 0.05
+    ratio = weights[far] / r[far] ** (dim - 1)
+    npt.assert_allclose(ratio, np.mean(ratio), rtol=1e-3)
+
+
+def test_radial_in_out_center_out():
+    """Test that in-out and center-out sampling of the same points agree."""
+    Nc, Ns = 32, 128
+    w_co = radial(initialize_2D_radial(2 * Nc, Ns, in_out=False))
+    w_io = radial(initialize_2D_radial(Nc, 2 * Ns - 1, in_out=True))
+    # Same non-center samples, the center weight is split among Nc or 2Nc samples.
+    w_co, w_io = np.sort(w_co)[2 * Nc :], np.sort(w_io)[Nc:]
+    npt.assert_allclose(w_co, w_io, rtol=1e-6)
+
+
+def test_voronoi_radial3D_dense():
+    """Test that voronoi matches the radial weights on a dense 3D radial."""
+    traj = initialize_3D_phyllotaxis_radial(256, 256)
+    w_vor = voronoi(traj)
+    w_rad = radial(traj)
+    rel = (w_vor / np.sum(w_vor)) / w_rad - 1
+    assert np.all(w_vor > 0)
+    assert abs(np.median(rel)) < 5e-3
+    assert np.percentile(np.abs(rel), 95) < 3e-2
+
+
+@mark.parametrize("osf", [1, 1.5, 2])
+@mark.parametrize(
+    "case",
+    cases_of(CasesTrajectories, "nyquist_radial2D", "nyquist_radial3D"),
+    ids=case_id,
+)
+@mark.parametrize(
+    "backend", param_backends("gpunufft", "tensorflow", "cufinufft", "finufft")
+)
+def test_pipe(backend, case, osf):
+    """Test the pipe method."""
+    traj, shape = case()
+    distance = radial_distance(traj, shape)
+    if osf != 2 and backend == "tensorflow":
+        pytest.skip("OSF < 2 not supported for tensorflow.")
+    if osf == 1 and "finufft" in backend:
+        pytest.skip("cufinufft and finufft dont support OSF=1")
+    result = pipe(traj, shape, backend=backend, osf=osf, max_iter=10)
+    if backend == "cufinufft":
+        result = result.get()
+    result = result / np.mean(result)
+    distance = distance / np.mean(distance)
+    r_err = 0.2
+    slope_err = None
+    if osf == 2:
+        r_err = 0.1
+        slope_err = 0.1
+        if backend == "gpunufft" and case_id(case) == "nyquist_radial3D":
+            slope_err = 0.15
+    if "finufft" in backend:
+        r_err *= 3
+        slope_err = slope_err * 4 if slope_err is not None else None
+    elif backend == "tensorflow":
+        r_err = 0.5
+    assert_correlate(
+        result,
+        distance.astype(result.dtype),
+        slope=1,
+        slope_err=slope_err,
+        r_value_err=r_err,
+    )

@@ -8,7 +8,6 @@ import torch
 import numpy as np
 from mrinufft._array_compat import NP2TORCH, _array_to_torch
 from torch.types import Tensor
-from deepinv.physics.forward import LinearPhysics
 
 
 def _backward_op_data(
@@ -29,19 +28,15 @@ def _backward_op_samples(
         factor *= np.pi * 2
     r = [torch.linspace(-s / 2, s / 2 - 1, s) * factor for s in nufft.shape]
     grid_r = torch.meshgrid(*r, indexing="ij")
-    grid_r = torch.stack(grid_r, dim=0).type_as(x)[:, None, None]
-    grid_x = x * grid_r  # Element-wise multiplication: x * r
-    # compute each kspace axis dimension separately
-    nufft_dx_dom = torch.cat(
-        [nufft.op(grid_x[i, ...])[None, :] for i in range(grid_x.size(0))],
-        dim=0,
-    )
-    grad_traj = -1j * torch.conj(dy) * nufft_dx_dom
-    grad_traj = torch.transpose(
-        torch.sum(grad_traj, dim=(1, 2)),
-        0,
-        1,
-    ).to(NP2TORCH[nufft.dtype])
+    grid_r = torch.stack(grid_r, dim=0).type_as(x)
+    # Accumulate one k-space axis at a time instead of cat-ing all ndim
+    # transforms and summing: this keeps a single (B, C, K) transform live
+    # rather than ndim of them, and a single image-domain temporary x*grid_r[i].
+    rows = [
+        torch.sum(-1j * torch.conj(dy) * nufft.op(x * grid_r[i]), dim=(0, 1))
+        for i in range(grid_r.size(0))
+    ]
+    grad_traj = torch.stack(rows, dim=0).transpose(0, 1).to(NP2TORCH[nufft.dtype])
     return grad_traj
 
 
@@ -55,7 +50,9 @@ def _backward_op_field_map(
         nufft.full_readout_time,
         device=dy.device,
     )
-    tmp = x * nufft.adj_op(dy * full_readout_time)
+    # y = A(Delta) x is holomorphic in Delta, with dy/dDelta(r) = x(r) t e(r):
+    # the vector-Jacobian product conjugates x.
+    tmp = x.conj() * nufft.adj_op(dy * full_readout_time)
     return tmp
 
 
@@ -78,18 +75,15 @@ def _backward_adj_samples(nufft, y: Tensor, dx: Tensor) -> None | Tensor:
         factor = 2 * np.pi if nufft.backend == "gpunufft" else 1
         r = [torch.linspace(-s / 2, s / 2 - 1, s) * factor for s in nufft.shape]
         grid_r = torch.meshgrid(*r, indexing="ij")
-        grid_r = torch.stack(grid_r, dim=0).type_as(dx)[:, None, None]
-        grid_dx = torch.conj(dx) * grid_r
-        # compute each kspace axis dimension separately
-        inufft_dx_dom = torch.cat(
-            [nufft.op(grid_dx[i, ...])[None, :] for i in range(grid_dx.size(0))],
-            dim=0,
-        )
-        grad_traj = 1j * y * inufft_dx_dom
-        # sum over n_coil and n_batchs dimensions
-        grad_traj = torch.transpose(torch.sum(grad_traj, dim=(1, 2)), 0, 1).to(
-            NP2TORCH[nufft.dtype]
-        )
+        grid_r = torch.stack(grid_r, dim=0).type_as(dx)
+        # Accumulate one k-space axis at a time (sum over n_coil and n_batchs
+        # dimensions) rather than cat-ing all ndim transforms: keeps a single
+        # (B, C, K) transform and image-domain temporary live at once.
+        rows = [
+            torch.sum(1j * y * nufft.op(torch.conj(dx) * grid_r[i]), dim=(0, 1))
+            for i in range(grid_r.size(0))
+        ]
+        grad_traj = torch.stack(rows, dim=0).transpose(0, 1).to(NP2TORCH[nufft.dtype])
     return grad_traj
 
 
@@ -128,7 +122,7 @@ class _NUFFT_OP(torch.autograd.Function):
         return nufft_op.op(x)
 
     @staticmethod
-    def backward(ctx, dy):
+    def backward(ctx, dy):  # ty: ignore[incompatible-method-override]  # torch idiom
         """Backward image -> k-space."""
         x = ctx.saved_tensors[0]
         return (
@@ -150,7 +144,7 @@ class _NUFFT_ADJOP(torch.autograd.Function):
         return nufft_op.adj_op(y)
 
     @staticmethod
-    def backward(ctx, dx):
+    def backward(ctx, dx):  # ty: ignore[incompatible-method-override]  # torch idiom
         """Backward image -> k-space."""
         y = ctx.saved_tensors[0]
         return (
@@ -212,8 +206,10 @@ class MRINufftAutoGrad(torch.nn.Module):
         self.nufft_op._grad_wrt_data = wrt_data
         self.nufft_op._grad_wrt_field_map = wrt_field_map
         if wrt_traj:
-            if self.nufft_op.backend in ["finufft", "cufinufft"]:
-                self.nufft_op._make_plan_grad()
+            if self.nufft_op.backend in ["finufft", "cufinufft", "mlx-nufft"]:
+                # Defined by the backend, or forwarded by wrappers through
+                # __getattr__ (e.g. MRIFourierCorrected).
+                self.nufft_op._make_plan_grad()  # ty: ignore[missing-attribute]
             # We initialize the samples as a torch tensor purely for autodiff purposes.
             # It can also be converted later to nn.Parameter, in which case it is
             # used for update also.
@@ -505,19 +501,19 @@ def kspace_as_cpx(y):
 def image_as_real(x):
     """View image tensor as real channel-packed tensor.
 
-    Converts a complex image tensor of shape (B, C, *XYZ) to a real-valued
-    tensor of shape (B, 2C, *XYZ) by moving the real/imaginary parts into
+    Converts a complex image tensor of shape ``(B, C, *XYZ)`` to a real-valued
+    tensor of shape ``(B, 2C, *XYZ)`` by moving the real/imaginary parts into
     the channel dimension.
 
     Parameters
     ----------
     x : torch.Tensor
-        Complex image tensor of shape (B, C, *XYZ).
+        Complex image tensor of shape ``(B, C, *XYZ)``.
 
     Returns
     -------
     torch.Tensor
-        Real-valued channel-packed tensor of shape (B, 2C, *XYZ).
+        Real-valued channel-packed tensor of shape ``(B, 2C, *XYZ)``.
     """
     b, c, *spatial = x.shape
     # view_as_real gives (B, C, *XYZ, 2); move last dim to channel position
@@ -530,18 +526,18 @@ def image_as_real(x):
 def image_as_cpx(x):
     """View real channel-packed image tensor as complex.
 
-    Converts a real-valued tensor of shape (B, 2C, *XYZ) back to a complex
-    tensor of shape (B, C, *XYZ).
+    Converts a real-valued tensor of shape ``(B, 2C, *XYZ)`` back to a complex
+    tensor of shape ``(B, C, *XYZ)``.
 
     Parameters
     ----------
     x : torch.Tensor
-        Real-valued channel-packed tensor of shape (B, 2C, *XYZ).
+        Real-valued channel-packed tensor of shape ``(B, 2C, *XYZ)``.
 
     Returns
     -------
     torch.Tensor
-        Complex tensor of shape (B, C, *XYZ).
+        Complex tensor of shape ``(B, C, *XYZ)``.
     """
     b, c2, *spatial = x.shape
     c = c2 // 2
@@ -579,37 +575,16 @@ def complex_view_wrapper(in_space, out_space):
     return decorator
 
 
-class DeepInvPhyNufft(LinearPhysics):
-    """Expose an MRINufftAutoGrad as as DeepInv Physics Operator."""
+def __getattr__(name):
+    """Keep the original DeepInverse import path available, with a warning."""
+    if name == "DeepInvPhyNufft":
+        from mrinufft._deprecation import moved_attribute
 
-    def __init__(self, autograd_nufft, viewed_as_real=False):
-        if not isinstance(autograd_nufft, MRINufftAutoGrad):
-            raise ValueError("autograd_nufft should be an instance of MRINufftAutoGrad")
-        super().__init__()
-        # since autograd_nufft is a nn.Module, we need to set it this way
-        # to avoid registering it as a sub-module / parameter.
-        self.__dict__["_operator"] = autograd_nufft
-        self.viewed_as_real = viewed_as_real
-
-    @complex_view_wrapper(in_space="img", out_space="ksp")
-    def A(self, x: Tensor, **kwargs) -> Tensor:
-        """Forward operation."""
-        return self._operator.op(x, **kwargs)
-
-    @complex_view_wrapper(in_space="ksp", out_space="img")
-    def A_adjoint(self, y: Tensor, **kwargs) -> Tensor:
-        """Adjoint operation."""
-        return self._operator.adj_op(y, **kwargs)
-
-    @complex_view_wrapper(in_space="ksp", out_space="img")
-    def A_dagger(self, y: Tensor, **kwargs) -> Tensor:
-        """Pseudo-inverse operation."""
-        return self._operator.nufft_op.pinv_solver(y, **kwargs)
-
-    def __getattr__(self, name):
-        """Get attribute."""
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            operator = super().__getattr__("_operator")
-            return getattr(operator, name)
+        return moved_attribute(
+            __name__,
+            name,
+            "mrinufft.operators",
+            since="1.7.0",
+            removed_in="1.9.0",
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,8 +1,26 @@
-"""Collection of operators applying the NUFFT used in a MRI context."""
+"""Collection of operators applying the NUFFT used in a MRI context.
+
+The recommended way to create a Fourier operator is to use the
+:py:func:`~mrinufft.operators.get_operator` function, select a NUFFT backend and
+provide the trajectory, shape and extras parameters. The Fourier operator can
+then be used to apply the forward :py:meth:`~.FourierOperatorBase.op` or adjoint
+NUFFT (:py:meth:`~.FourierOperatorBase.adj_op`), or to compute the
+pseudo-inverse of the operator (:py:meth:`~.FourierOperatorBase.pinv_solver`).
+
+.. tip::
+
+   All the operators abide by the same interface, and could (mostly) be used
+   interchangeably. See :ref:`mri-nufft-interface` for a detailed description of
+   the interface.
+
+
+"""
 
 import importlib
 import pkgutil
 import pathlib
+
+from mrinufft._array_compat import AUTOGRAD_AVAILABLE, DEEPINV_AVAILABLE
 
 from .base import (
     FourierOperatorBase,
@@ -14,6 +32,7 @@ from .off_resonance import MRIFourierCorrected
 from .stacked import MRIStackedNUFFT
 from .subspace import MRISubspace
 from .cartesian import MRICartesianOperator
+from .toeplitz import compute_toeplitz_kernel, apply_toeplitz_kernel
 
 __all__ = [
     "FourierOperatorBase",
@@ -24,6 +43,8 @@ __all__ = [
     "check_backend",
     "get_operator",
     "list_backends",
+    "compute_toeplitz_kernel",
+    "apply_toeplitz_kernel",
 ]
 #
 # load all the interfaces modules
@@ -39,9 +60,23 @@ for v in FourierOperatorBase.interfaces.values():
     __all__.append(v[1].__name__)  # add the interface to the __all__ list
     globals()[v[1].__name__] = v[1]  # add the interface to the module namespace
 
-try:
-    from .autodiff import kspace_as_real, kspace_as_cpx, image_as_real, image_as_cpx
+# Expose optional Torch and DeepInverse helpers lazily.
+_AUTODIFF_HELPERS = ("kspace_as_real", "kspace_as_cpx", "image_as_real", "image_as_cpx")
 
-    __all__ += ["kspace_as_real", "kspace_as_cpx", "image_as_real", "image_as_cpx"]
-except ImportError:
-    pass
+if AUTOGRAD_AVAILABLE:
+    __all__ += list(_AUTODIFF_HELPERS)
+if DEEPINV_AVAILABLE:
+    __all__.append("DeepInvPhyNufft")
+
+
+def __getattr__(name):
+    """Lazily resolve the autodiff helpers (PEP 562)."""
+    if name in _AUTODIFF_HELPERS:
+        from . import autodiff
+
+        return getattr(autodiff, name)
+    if name == "DeepInvPhyNufft":
+        from .outerfaces import DeepInvPhyNufft
+
+        return DeepInvPhyNufft
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,22 +1,25 @@
 """Pytorch MRI Nufft Operators."""
 
-import warnings
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, override
+
 import numpy as np
 from mrinufft.operators.base import FourierOperatorBase
 from mrinufft._utils import proper_trajectory
 from mrinufft._array_compat import (
-    ArrayTypes,
+    is_array,
     is_cuda_tensor,
     with_torch,
     _array_to_torch,
+    TORCH_AVAILABLE,
+    _module_available,
 )
 
-TORCH_AVAILABLE = True
-try:
-    import torchkbnufft as tkbn
+if TYPE_CHECKING:
     import torch
-except ImportError:
-    TORCH_AVAILABLE = False
+
+TORCHKBNUFFT_AVAILABLE = _module_available("torchkbnufft") and TORCH_AVAILABLE
 
 
 class MRITorchKbNufft(FourierOperatorBase):
@@ -60,8 +63,11 @@ class MRITorchKbNufft(FourierOperatorBase):
 
     """
 
-    available = TORCH_AVAILABLE
+    available = TORCHKBNUFFT_AVAILABLE
     autograd_available = False
+    _samples: torch.Tensor
+    # Unlike the numpy base operator, smaps are kept as a tensor.
+    _smaps: torch.Tensor | None  # ty: ignore[incompatible-attribute-override]
 
     def __init__(
         self,
@@ -78,6 +84,8 @@ class MRITorchKbNufft(FourierOperatorBase):
         **kwargs,
     ):
         super().__init__()
+        import torch
+        import torchkbnufft as tkbn
 
         if use_gpu:
             self.device = "cuda"
@@ -110,7 +118,12 @@ class MRITorchKbNufft(FourierOperatorBase):
         self._tkb_op = tkbn.KbNufft(im_size=self.shape).to(self.device)
         self._tkb_adj_op = tkbn.KbNufftAdjoint(im_size=self.shape).to(self.device)
 
-    @FourierOperatorBase.smaps.setter
+    @property
+    def smaps(self) -> torch.Tensor | None:
+        """Sensitivity maps of the operator."""
+        return self._smaps
+
+    @smaps.setter
     def smaps(self, new_smaps):
         """Update smaps.
 
@@ -125,7 +138,7 @@ class MRITorchKbNufft(FourierOperatorBase):
             self._smaps = None
             return
 
-        if not isinstance(new_smaps, ArrayTypes):
+        if not is_array(new_smaps):
             raise TypeError("Smaps should be an array-like object.")
         new_smaps = _array_to_torch(new_smaps)
 
@@ -137,7 +150,7 @@ class MRITorchKbNufft(FourierOperatorBase):
             raise ValueError("Smaps should match image shape.")
         if C != self._n_coils:
             self._n_coils = C
-            warnings.warn("updating number of coils via Smaps.")
+            self.log.warning("updating number of coils via Smaps.")
         self._smaps = new_smaps
 
     @with_torch
@@ -157,14 +170,24 @@ class MRITorchKbNufft(FourierOperatorBase):
         data = data.reshape((B, 1 if self.uses_sense else C, *XYZ))
         data = data.to(self.device, copy=False)
 
-        if self.smaps is not None:
+        if self.smaps is not None and self.smaps.dtype != data.dtype:
             self.smaps = self.smaps.to(data.dtype, copy=False)
 
         kdata = self._tkb_op.forward(
-            image=data, omega=self.samples.t(), smaps=self.smaps
+            image=data, omega=self._samples.t(), smaps=self.smaps
         )
-        kdata /= self.norm_factor
+        kdata *= self.inv_norm_factor
         return self._safe_squeeze(kdata)
+
+    @with_torch
+    def _op(self, data, out):
+        self._tkb_op.forward(data, omega=self._samples.t())
+        return out
+
+    @with_torch
+    def _adj_op(self, coeffs, out):
+        self._tkb_adj_op.forward(data=coeffs, omega=self._samples.t())
+        return out
 
     @with_torch
     def adj_op(self, coeffs, out=None):
@@ -183,16 +206,16 @@ class MRITorchKbNufft(FourierOperatorBase):
         coeffs = coeffs.reshape((B, C, K))
         coeffs = coeffs.to(self.device, copy=False)
 
-        if self.smaps is not None:
+        if self.smaps is not None and self.smaps.dtype != coeffs.dtype:
             self.smaps = self.smaps.to(coeffs.dtype, copy=False)
         if self.density:
             coeffs = coeffs * self.density
 
         img = self._tkb_adj_op.forward(
-            data=coeffs, omega=self.samples.t(), smaps=self.smaps
+            data=coeffs, omega=self._samples.t(), smaps=self.smaps
         )
         img = img.reshape((B, 1 if self.uses_sense else C, *XYZ))
-        img /= self.norm_factor
+        img *= self.inv_norm_factor
         return self._safe_squeeze(img)
 
     @with_torch
@@ -215,16 +238,51 @@ class MRITorchKbNufft(FourierOperatorBase):
         ret = self.adj_op(self.op(data) - obs_data)
         return ret
 
+    def compute_toeplitz_kernel(self) -> torch.Tensor:
+        """Compute the Toeplitz kernel for the Gram operator."""
+        import torchkbnufft as tkbn
+
+        self._toeplitz_kernel = tkbn.calc_toeplitz_kernel(self._samples.t(), self.shape)
+        return self._toeplitz_kernel
+
+    @with_torch
+    def gram_op(self, data, toeplitz=True):
+        """Compute the Gram operator."""
+        import torchkbnufft as tkbn
+
+        if not toeplitz:
+            return self.adj_op(self.op(data))
+        if not hasattr(self, "_gram_op"):
+            # initialize the toeplitz approximation for the gram operator.
+            self._gram_op = tkbn.ToepNufft()
+        kernel = self._toeplitz_kernel
+        if kernel is None:
+            kernel = self.compute_toeplitz_kernel()
+        data = data.to(dtype=kernel.dtype, copy=False)
+        smaps = self.smaps
+        if smaps is not None:
+            smaps = smaps.to(data.dtype, copy=False)
+            # ToepNufft expects one smaps set per batch element.
+            smaps = smaps.unsqueeze(0).expand(data.shape[0], *smaps.shape)
+
+        img = self._gram_op(
+            data,
+            kernel,
+            smaps=smaps,
+            norm="ortho",
+        ).reshape(data.shape)
+        return self._safe_squeeze(img)
+
     @classmethod
     @with_torch
     def pipe(
         cls,
         kspace_loc,
         volume_shape,
-        max_iter=10,
-        osf=2,
-        normalize=True,
-        use_gpu=False,
+        max_iter: int = 10,
+        osf: float = 2,
+        normalize: bool = True,
+        use_gpu: bool = False,
         **kwargs,
     ):
         """Compute the density compensation weights for a given set of kspace locations.
@@ -245,7 +303,10 @@ class MRITorchKbNufft(FourierOperatorBase):
         use_gpu: bool, default False
             Whether to use the GPU
         """
-        volume_shape = (np.array(volume_shape) * osf).astype(int)
+        import torchkbnufft as tkbn
+        import torch
+
+        volume_shape = tuple((np.array(volume_shape) * osf).astype(int))
         grid_op = MRITorchKbNufft(
             samples=kspace_loc,
             shape=volume_shape,
@@ -254,7 +315,7 @@ class MRITorchKbNufft(FourierOperatorBase):
             **kwargs,
         )
         density_comp = tkbn.calc_density_compensation_function(
-            ktraj=kspace_loc, im_size=volume_shape, max_iter=max_iter
+            ktraj=kspace_loc, im_size=volume_shape, num_iterations=max_iter
         )
         if normalize:
             spike = torch.zeros(volume_shape, dtype=torch.float32).to(grid_op.device)

@@ -4,18 +4,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from scipy.ndimage import zoom
 from typing import TYPE_CHECKING
-import warnings
 
 from mrinufft._array_compat import with_numpy_cupy, CUPY_AVAILABLE
 import numpy as np
 from numpy.typing import NDArray
 
-from mrinufft._array_compat import get_array_module, is_host_array, is_cuda_array
+from mrinufft._array_compat import Array, get_array_module, is_host_array, is_cuda_array
 from mrinufft.extras import get_orc_factorization, get_complex_fieldmap_rad
 from .base import FourierOperatorBase, power_method, get_operator, AUTOGRAD_AVAILABLE
 
 if TYPE_CHECKING:
-    from mrinufft.operators.autodiff import MRINufftAutoGrad, DeepInvPhyNufft
+    from mrinufft.extras.field_map import OrcMethod
+    from mrinufft.operators.autodiff import MRINufftAutoGrad
 
 if CUPY_AVAILABLE:
     import cupy as cp
@@ -54,12 +54,14 @@ class MRIFourierCorrected(FourierOperatorBase):
     interpolators: str, dict, tuple[NDArray, NDArray]
         Determine how to decompose the field-map.
 
-        - If ``str``, use an existing method in `extra/field_map.py` with
-          default parameters
-        - If ``{"name":name, **kwargs}`` use an existing
-          method in `extra_field_map.py` parameterize by kwargs.
-        - If``tuple[NDArray, NDArray]`` use this directly as the decomposition
-          (B and C)
+        - If ``str``, use an existing method from
+          py:func:`~mrinufft.extras.get_orc_factorization` with default
+          parameters
+        - If ``{"name":name, **kwargs}`` use an existing method
+          py:func:`~mrinufft.extras.get_orc_factorization` parameterize by
+          kwargs.
+        - If``tuple[NDArray, NDArray]`` use this directly as the
+          decomposition (B and C)
 
     Notes
     -----
@@ -88,27 +90,26 @@ class MRIFourierCorrected(FourierOperatorBase):
         interpolator: str | dict | tuple[NDArray, NDArray] = "svd",
     ):
         self._fourier_op = fourier_op
+        self.autograd_available = fourier_op.autograd_available
         self.squeeze_dims = self._fourier_op.squeeze_dims
         self._fourier_op.squeeze_dims = False  # we will manage shapes here.
 
-        if (
-            b0_map is None
-            and readout_time is None
-            and not isinstance(interpolator, tuple)
-        ):
+        if isinstance(interpolator, tuple | list):
+            complex_field_map = None
+        elif b0_map is None or readout_time is None:
             raise ValueError(
                 "b0_map  and readout_time required for off-resonance correction."
             )
-
-        complex_field_map = get_complex_fieldmap_rad(b0_map, r2star_map)
+        else:
+            complex_field_map = get_complex_fieldmap_rad(b0_map, r2star_map)
 
         self.compute_interpolator(interpolator, complex_field_map, readout_time, mask)
 
     @with_numpy_cupy
     def compute_interpolator(
         self,
-        interpolators: str | dict | tuple[NDArray, NDArray],
-        field_map: NDArray,
+        interpolators: str | dict | tuple[NDArray, NDArray] | OrcMethod,
+        field_map: Array | None,
         readout_time: NDArray | None,
         mask: NDArray | None,
     ):
@@ -116,11 +117,39 @@ class MRIFourierCorrected(FourierOperatorBase):
 
         Sets the B and C attributes.
         """
-        xp = get_array_module(field_map)
+        self.readout_time = readout_time
+        self.n_shots = 1
 
+        # with_numpy_cupy passes tuples of arrays on as lists.
+        if isinstance(interpolators, tuple | list):
+            B, C = interpolators
+            try:
+                _ = get_array_module(B)
+            except ValueError as e:
+                raise ValueError(
+                    "Provide a tuple of 2 array_like data"
+                    " for space and time interpolators"
+                ) from e
+
+            if B.shape[0] != self.n_samples:
+                n_shot, r = divmod(self.n_samples, B.shape[0])
+                if r != 0:
+                    raise ValueError(
+                        "Time interpolator should divide or equal size of the samples."
+                    )
+                self.n_shots = n_shot
+            # Cast once here rather than relying on implicit dtype promotion
+            # on every op/adj_op call.
+            self.B = B.astype(self.cpx_dtype, copy=False)
+            self.C = C.astype(self.cpx_dtype, copy=False)
+            return
+        if field_map is None or readout_time is None:
+            raise ValueError("field_map and readout_time are required.")
+
+        xp = get_array_module(field_map)
         # Resize to match fourier shape
         if field_map.shape != self._fourier_op.shape:
-            warnings.warn(
+            self.log.warning(
                 "field_map and mask will be interpolated to match image shape."
             )
             zoom_func = cp_zoom if xp.__name__ == "cupy" else zoom
@@ -140,10 +169,8 @@ class MRIFourierCorrected(FourierOperatorBase):
 
         self._field_map = field_map
         self.mask = mask
-        self.readout_time = readout_time
 
         readout_time = readout_time.ravel()
-        self.n_shots = 1
         if readout_time.size != self.n_samples:
             n_shot, r = divmod(self.n_samples, readout_time.size)
             if r != 0:
@@ -156,26 +183,6 @@ class MRIFourierCorrected(FourierOperatorBase):
             # No off-resonance effect
             self.B = xp.ones((self.n_samples, 1), dtype=self.cpx_dtype)
             self.C = xp.ones((1, *self.shape), dtype=self.cpx_dtype)
-            return
-
-        if isinstance(interpolators, tuple):
-            B, C = interpolators
-            try:
-                _ = get_array_module(B)
-            except ValueError as e:
-                raise ValueError(
-                    "Provide a tuple of 2 array_like data"
-                    " for space and time interpolators"
-                ) from e
-
-            if B.size != self.n_samples:
-                n_shot, r = divmod(self.n_samples, B.shape[0])
-                if r != 0:
-                    raise ValueError(
-                        "Time interpolator should divide or equal size of the samples."
-                    )
-                self.n_shots = n_shot
-            self.B, self.C = B, C
             return
 
         kwargs = {}
@@ -192,7 +199,7 @@ class MRIFourierCorrected(FourierOperatorBase):
             field_map=field_map, readout_time=readout_time, mask=mask, **kwargs
         )
 
-    def update_field_map(self, new_field_map: NDArray):
+    def update_field_map(self, new_field_map: Array):
         """Update the field map and recompute the interpolators."""
         self.compute_interpolator(
             interpolators=self.interpolator_method,
@@ -202,12 +209,12 @@ class MRIFourierCorrected(FourierOperatorBase):
         )
 
     @property
-    def field_map(self) -> NDArray:
+    def field_map(self) -> Array | None:
         """Get the field map used for off-resonance correction."""
         return self._field_map
 
     @field_map.setter
-    def field_map(self, new_field_map: NDArray):
+    def field_map(self, new_field_map: Array):
         """Update the field map and recompute the interpolators."""
         self.update_field_map(new_field_map)
 
@@ -215,11 +222,23 @@ class MRIFourierCorrected(FourierOperatorBase):
     def full_readout_time(self) -> NDArray:
         """Get the full readout time for all samples."""
         xp = get_array_module(self.readout_time)
-        return xp.repeat(self.readout_time, self.n_shots)
+        return xp.tile(self.readout_time, self.n_shots)
 
-    def autograd_available(self) -> bool:
-        """Whether the operator supports autograd differentiation."""
-        return self._fourier_op.autograd_available
+    @property
+    def n_samples(self) -> int:
+        """Number of samples in the k-space."""
+        # Force offload to the underlying operator
+        # Otherwise, the stacked-interface cannot be used with orc.
+        return self._fourier_op.n_samples
+
+    @property
+    def density(self) -> NDArray | None:
+        """Density compensation of the underlying operator."""
+        return self._fourier_op.density
+
+    @density.setter
+    def density(self, value: NDArray | None):
+        self._fourier_op.density = value
 
     def __getattr__(self, name):
         """Delegate attribute to internal operator."""
@@ -245,10 +264,10 @@ class MRIFourierCorrected(FourierOperatorBase):
 
         on_gpu = is_cuda_array(data)
         if is_host_array(self.B) and on_gpu:
-            warnings.warn("Interpolators are on CPU, moving GPU image data to CPU.")
+            self.log.warning("Interpolators are on CPU, moving GPU image data to CPU.")
             data = data.get()
         elif is_cuda_array(self.B) and not on_gpu:
-            warnings.warn("Interpolators are on GPU, moving CPU image data to GPU")
+            self.log.warning("Interpolators are on GPU, moving CPU image data to GPU")
             data = cp.array(data, copy=None)
 
         xp = get_array_module(self.B)
@@ -257,13 +276,22 @@ class MRIFourierCorrected(FourierOperatorBase):
         )
 
         data_d = xp.asarray(data)
+        # Reused across interpolators instead of allocating a fresh
+        # (C[ll] * data_d) temporary on every iteration.
+        cdata = xp.empty(data_d.shape, dtype=self.cpx_dtype)
         for ll in range(self.n_interpolators):
-            ytmp = self._fourier_op.op(self.C[ll] * data_d, *args).reshape(B, C, NS, NK)
-            y += (self.B[:, ll] * ytmp).reshape(B, C, K)
+            xp.multiply(self.C[ll], data_d, out=cdata)
+            # op() returns a fresh array; weight it in place instead of
+            # allocating a second (B * ytmp) temp before accumulating.
+            ytmp = self._fourier_op.op(cdata, *args).reshape(B, C, NS, NK)
+            ytmp *= self.B[:, ll]
+            y += ytmp.reshape(B, C, K)
 
-        if on_gpu:
-            y = cp.array(y, copy=None)
-        elif is_cuda_array(y):
+        # Return on the same device as the input; only transfer on a genuine
+        # device mismatch (no-op wrapper when y is already on the right device).
+        if on_gpu and is_host_array(y):
+            y = cp.asarray(y)
+        elif not on_gpu and is_cuda_array(y):
             y = y.get()
         return self._safe_squeeze(y)
 
@@ -288,7 +316,6 @@ class MRIFourierCorrected(FourierOperatorBase):
         B, C = self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
         NS, NK = self.n_shots, self.n_samples_per_shot
-        ytmp = xp.zeros((B, C, K), dtype=self.cpx_dtype)
         on_gpu = is_cuda_array(coeffs)
         if is_host_array(self.B) and on_gpu:
             coeffs = coeffs.get()
@@ -300,17 +327,30 @@ class MRIFourierCorrected(FourierOperatorBase):
         else:
             img = xp.zeros((B, 1, *XYZ), dtype=self.cpx_dtype)
         coeffs = coeffs.reshape(B, C, NS, NK)
+        # Reused across interpolators instead of allocating a fresh
+        # (Bconj * coeffs) temporary on every iteration.
+        ytmp = xp.empty_like(coeffs)
         for ll in range(self.n_interpolators):
             Bconj = self.B[:, ll].conj()
             Cconj = self.C[ll].conj()
-            ytmp = (Bconj * coeffs).reshape(B, C, K)
-            img += Cconj * self._fourier_op.adj_op(ytmp)
+            xp.multiply(Bconj, coeffs, out=ytmp)
+            tmp = self._fourier_op.adj_op(ytmp.reshape(B, C, K))
+            tmp *= Cconj
+            img += tmp
 
-        if on_gpu:
-            img = cp.array(img, copy=None)
-        elif is_cuda_array(img):
+        # Return on the same device as the input; only transfer on a genuine
+        # device mismatch (no-op wrapper when img is already on the right device).
+        if on_gpu and is_host_array(img):
+            img = cp.asarray(img)
+        elif not on_gpu and is_cuda_array(img):
             img = img.get()
         return self._safe_squeeze(img)
+
+    def _op(self, image, coeffs):
+        return self._fourier_op._op(image, coeffs)
+
+    def _adj_op(self, coeffs, image):
+        return self._fourier_op._adj_op(coeffs, image)
 
     def get_lipschitz_cst(self, max_iter=10, **kwargs):
         """Return the Lipschitz constant of the operator.

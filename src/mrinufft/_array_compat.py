@@ -1,78 +1,116 @@
 """Array libraries compatibility utils."""
 
-import warnings
-from numbers import Number  # abstract base type for python numeric type
-from functools import wraps, partial
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import logging
+from collections.abc import Callable
+from functools import partial, wraps
 from inspect import cleandoc
-from numpy.typing import NDArray, DTypeLike
+from numbers import Number  # abstract base type for python numeric type
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, TypeVar
+
 import numpy as np
+from numpy.typing import DTypeLike, NDArray
 
-ARRAY_LIBS = {
-    "numpy": (np, np.ndarray),
-    "cupy": (None, None),
-    "torch": (None, None),
-    "tensorflow": (None, None),
-}
-
-ArrayTypes = np.ndarray
-# TEST import of array libraries.
-
-TENSORFLOW_AVAILABLE = True
-CUPY_AVAILABLE = True
-AUTOGRAD_AVAILABLE = True
-TORCH_AVAILABLE = True
-
-try:
-    import cupy as cp
-
-    ARRAY_LIBS["cupy"] = (cp, cp.ndarray)
-    ArrayTypes = ArrayTypes | cp.ndarray
-except ImportError:
-    CUPY_AVAILABLE = False
-
-try:
+if TYPE_CHECKING:
     import torch
 
-    ARRAY_LIBS["torch"] = (torch, torch.Tensor)
-    ArrayTypes = ArrayTypes | torch.Tensor
-except ImportError:
-    AUTOGRAD_AVAILABLE = False
-    TORCH_AVAILABLE = False
-    pass
-    NP2TORCH = {}
-else:
-    NP2TORCH = {
-        np.dtype("float64"): torch.float64,
-        np.dtype("float32"): torch.float32,
-        np.dtype("complex64"): torch.complex64,
-        np.dtype("complex128"): torch.complex128,
-    }
-try:
-    import tensorflow as tf
-    from tensorflow.experimental import numpy as tnp
+logger = logging.getLogger(__name__)
 
-    ARRAY_LIBS["tensorflow"] = (tnp, tnp.ndarray)
-    ArrayTypes = ArrayTypes | tnp.ndarray
-except ImportError:
-    TENSORFLOW_AVAILABLE = False
-    pass
+#: Any array type accepted by the multi-backend entry points.
+# Cupy does not (yet) provide Type stubs, so we just use NDArray from numpy.
+type Array = NDArray[Any] | torch.Tensor
 
-DEEPINV_AVAILABLE = TORCH_AVAILABLE
-
-try:
-    from deepinv.physics.forward import LinearPhysics
-except ImportError:
-    DEEPINV_AVAILABLE = False
-    pass
+#: Array of the same library at input and output, e.g. for functions decorated
+#: with ``with_numpy_cupy``. Cupy arrays have no type stubs, so they match too.
+ArrayT = TypeVar("ArrayT", NDArray[Any], "torch.Tensor")
 
 
-def get_array_module(array: NDArray | Number) -> np:  # type: ignore
-    """Get the module of the array."""
+def _module_available(name: str) -> bool:
+    """Check availability of an optional dependency without importing it."""
+    return importlib.util.find_spec(name) is not None
+
+
+CUPY_AVAILABLE = _module_available("cupy")
+TORCH_AVAILABLE = _module_available("torch")
+AUTOGRAD_AVAILABLE = TORCH_AVAILABLE
+TENSORFLOW_AVAILABLE = _module_available("tensorflow")
+DEEPINV_AVAILABLE = TORCH_AVAILABLE and _module_available("deepinv")
+MRPRO_AVAILABLE = TORCH_AVAILABLE and _module_available("mrpro")
+
+_ARRAY_NAMESPACES = ("numpy", "cupy", "torch", "tensorflow")
+
+
+def is_array(x: Any) -> bool:
+    """Return True if x is a numpy/cupy/torch/tensorflow array (not a np scalar)."""
+    return (
+        not isinstance(x, np.generic | np.dtype)
+        and _get_array_module_name(x) in _ARRAY_NAMESPACES
+    )
+
+
+_NP2TORCH = None
+_TF_CUDA_AVAILABLE = None
+
+
+def _np2torch():
+    """Lazily build and cache the numpy->torch dtype mapping."""
+    global _NP2TORCH
+    if _NP2TORCH is None:
+        import torch
+
+        _NP2TORCH = {
+            np.dtype("float64"): torch.float64,
+            np.dtype("float32"): torch.float32,
+            np.dtype("complex64"): torch.complex64,
+            np.dtype("complex128"): torch.complex128,
+        }
+    return _NP2TORCH
+
+
+def _tf_cuda_is_available():
+    """Check (and cache) whether Tensorflow has CUDA support."""
+    global _TF_CUDA_AVAILABLE
+    if _TF_CUDA_AVAILABLE is None:
+        if TENSORFLOW_AVAILABLE:
+            import tensorflow as tf
+
+            devices = tf.config.list_physical_devices()
+            _TF_CUDA_AVAILABLE = "GPU" in [d.device_type for d in devices]
+        else:
+            _TF_CUDA_AVAILABLE = False
+    return _TF_CUDA_AVAILABLE
+
+
+def __getattr__(name: str) -> Any:
+    """Expose lazily-computed values as module attributes (PEP 562)."""
+    if name == "NP2TORCH":
+        return _np2torch()
+    if name == "TF_CUDA_AVAILABLE":
+        return _tf_cuda_is_available()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _get_array_module_name(array) -> str:
+    return type(array).__module__.partition(".")[0]
+
+
+def get_array_module(array: Any) -> ModuleType:
+    """Get the array module (numpy/cupy/torch/tnp) of an array."""
     if isinstance(array, Number | np.generic):
         return np
-    for lib, array_type in ARRAY_LIBS.values():
-        if lib is not None and isinstance(array, array_type):
-            return lib
+    root = _get_array_module_name(array)
+    if root == "numpy":
+        return np
+    if root in ("cupy", "torch"):
+        return importlib.import_module(root)
+    if root == "tensorflow":
+        from tensorflow.experimental import numpy as tnp
+
+        return tnp
     raise ValueError(f"Unknown array library (={type(array)}.")
 
 
@@ -81,24 +119,9 @@ def auto_cast(array, dtype: DTypeLike):
 
     This automatically convert numpy/torch dtype to suitable format.
     """
-    module = get_array_module(array)
-    if module.__name__ == "torch":
-        return array.to(NP2TORCH[np.dtype(dtype)], copy=False)
-    else:
-        return array.astype(dtype, copy=False)
-
-
-def _tf_cuda_is_available():
-    """Check whether Tensorflow has CUDA support or not."""
-    if TENSORFLOW_AVAILABLE:
-        devices = tf.config.list_physical_devices()
-        device_type = [device.device_type for device in devices]
-        return "GPU" in device_type
-    else:
-        return False
-
-
-TF_CUDA_AVAILABLE = _tf_cuda_is_available()
+    if _get_array_module_name(array) == "torch":
+        return array.to(_np2torch()[np.dtype(dtype)], copy=False)
+    return array.astype(dtype, copy=False)
 
 
 def is_cuda_array(var) -> bool:
@@ -109,17 +132,17 @@ def is_cuda_array(var) -> bool:
         return False
 
 
-def is_cuda_tensor(var: ArrayTypes) -> bool:
+def is_cuda_tensor(var: Any) -> bool:
     """Check if var is a CUDA tensor."""
-    return TORCH_AVAILABLE and isinstance(var, torch.Tensor) and var.is_cuda
+    return _get_array_module_name(var) == "torch" and var.is_cuda
 
 
-def is_host_array(var: ArrayTypes) -> bool:
+def is_host_array(var: Any) -> bool:
     """Check if var is a host contiguous np array."""
     try:
         if isinstance(var, np.ndarray):
             if not var.flags.c_contiguous:
-                warnings.warn("The input is CPU array but not C-contiguous. ")
+                logger.warning("The input is CPU array but not C-contiguous. ")
                 return False
             return True
     except Exception:
@@ -129,6 +152,8 @@ def is_host_array(var: ArrayTypes) -> bool:
 
 def pin_memory(array: NDArray) -> NDArray:
     """Create a copy of the array in pinned memory."""
+    import cupy as cp
+
     mem = cp.cuda.alloc_pinned_memory(array.nbytes)
     ret = np.frombuffer(mem, array.dtype, array.size).reshape(array.shape)
     ret[...] = array
@@ -170,11 +195,11 @@ TF_NOTE = """
 """
 
 
-def _with(fun, _to_inner_xp, note):
+def _with[**P, R](fun: Callable[P, R], _to_inner_xp, note: str) -> Callable[P, R]:
     """Create a decorator to convert to a given array interface."""
 
     @wraps(fun)
-    def wrapper(*args, **kwargs):
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
 
         leading_arg = _get_leading_argument(args, kwargs)
 
@@ -197,22 +222,22 @@ def _with(fun, _to_inner_xp, note):
     return wrapper
 
 
-def with_numpy(fun):
+def with_numpy[**P, R](fun: Callable[P, R]) -> Callable[P, R]:
     """Ensure the function works internally with numpy array."""
     return _with(fun, _to_numpy, NUMPY_NOTE)
 
 
-def with_tensorflow(fun):
+def with_tensorflow[**P, R](fun: Callable[P, R]) -> Callable[P, R]:
     """Ensure the function works internally with tensorflow array."""
     return _with(fun, _to_tensorflow, TF_NOTE)
 
 
-def with_numpy_cupy(fun):
+def with_numpy_cupy[**P, R](fun: Callable[P, R]) -> Callable[P, R]:
     """Ensure the function works internally with numpy or cupy array."""
     return _with(fun, _to_numpy_cupy, NUMPY_CUPY_NOTE)
 
 
-def with_torch(fun):
+def with_torch[**P, R](fun: Callable[P, R]) -> Callable[P, R]:
     """Ensure the function works internally with Torch."""
     return _with(fun, _to_torch, TORCH_NOTE)
 
@@ -245,11 +270,22 @@ def _get_leading_argument(args, kwargs):
 def _array_to_numpy(_arg):
     """Convert array to Numpy."""
     if is_cuda_array(_arg):
-        warnings.warn("data is on gpu, it will be moved to CPU.")
+        # go up the call stack, and get a more useful logger
+        caller_logger = logger
+        for frame_info in inspect.stack():
+            module = inspect.getmodule(frame_info.frame)
+            if module and module.__name__ != __name__:
+                caller_logger = logging.getLogger(module.__name__)
+                break
+        caller_logger.warning(
+            f"{frame_info.function}: data is on gpu, it will be moved to CPU."
+        )
     xp = get_array_module(_arg)
     if xp.__name__ == "torch":
         _arg = _arg.numpy(force=True)
     elif xp.__name__ == "cupy":
+        import cupy as cp
+
         _arg = cp.asnumpy(_arg)
     elif "tensorflow" in xp.__name__:
         _arg = _arg.numpy()
@@ -258,6 +294,8 @@ def _array_to_numpy(_arg):
 
 def _array_to_cupy(_arg, device=None):
     """Convert array to Cupy."""
+    import cupy as cp
+
     xp = get_array_module(_arg)
     if xp.__name__ == "numpy":
         with cp.cuda.Device(device):
@@ -271,6 +309,8 @@ def _array_to_cupy(_arg, device=None):
         else:
             _arg = cp.from_dlpack(_arg)
     elif "tensorflow" in xp.__name__:
+        import tensorflow as tf
+
         if "CPU" in _arg.device:
             with cp.cuda.Device(device):
                 _arg = cp.asarray(_arg.numpy())
@@ -282,6 +322,8 @@ def _array_to_cupy(_arg, device=None):
 
 def _array_to_torch(_arg, device=None):
     """Convert array to torch."""
+    import torch
+
     if device is None:
         device = _get_device(_arg)
     xp = get_array_module(_arg)
@@ -291,9 +333,13 @@ def _array_to_torch(_arg, device=None):
         if torch.cuda.is_available():
             _arg = torch.from_dlpack(_arg)
         else:
-            warnings.warn("data is on gpu, it will be moved to CPU.")
+            import cupy as cp
+
+            logger.warning("data is on gpu, it will be moved to CPU.")
             _arg = torch.as_tensor(cp.asnumpy(_arg))
     elif "tensorflow" in xp.__name__:
+        import tensorflow as tf
+
         if "CPU" in _arg.device:
             _arg = torch.as_tensor(_arg.numpy(), device=device)
         else:
@@ -302,27 +348,35 @@ def _array_to_torch(_arg, device=None):
 
 
 def _array_to_tensorflow(_arg):
+    import tensorflow as tf
+
     xp = get_array_module(_arg)
     if xp.__name__ == "numpy":
         with tf.device("CPU"):
             _arg = tf.convert_to_tensor(_arg)
     elif xp.__name__ == "cupy":
-        if TF_CUDA_AVAILABLE:
+        if _tf_cuda_is_available():
             _arg = tf.experimental.dlpack.from_dlpack(_arg.toDlpack())
         else:
-            warnings.warn("data is on gpu, it will be moved to CPU.")
+            import cupy as cp
+
+            logger.warning("data is on gpu, it will be moved to CPU.")
             _arg = tf.convert_to_tensor(cp.asnumpy(_arg))
     elif xp.__name__ == "torch":
+        import torch.utils.dlpack
+
         if _arg.requires_grad:
             _arg = _arg.detach()
         if _arg.is_cpu:
             _arg = tf.convert_to_tensor(_arg)
-        elif TF_CUDA_AVAILABLE:
+        elif _tf_cuda_is_available():
             _arg = tf.experimental.dlpack.from_dlpack(
                 torch.utils.dlpack.to_dlpack(_arg)
             )
         else:
             _arg = tf.convert_to_tensor(_arg.numpy(force=True))
+
+    return _arg
 
 
 def _convert(_array_to_xp, args, kwargs=None):
@@ -332,9 +386,9 @@ def _convert(_array_to_xp, args, kwargs=None):
         _arg = args[n]
         # All array are converted to the detected module
         # but numpy scalars are left as is.
-        if isinstance(_arg, ArrayTypes):
+        if is_array(_arg):
             args[n] = _array_to_xp(_arg)
-        elif isinstance(_arg, tuple | list) and isinstance(_arg[0], ArrayTypes):
+        elif isinstance(_arg, tuple | list) and is_array(_arg[0]):
             args[n], _ = _convert(_array_to_xp, _arg)
         elif isinstance(_arg, dict):
             _, args[n] = _convert(_array_to_xp, [], _arg)
@@ -354,7 +408,7 @@ def _to_numpy(args, kwargs=None, device=None):
     return _convert(_array_to_numpy, args, kwargs)
 
 
-def _to_cupy(args, kwargs=None, device=None):
+def _to_cupy(args, kwargs=None, device: Any = None):
     """Convert a sequence of arguments to cupy.
 
     Non-arrays are ignored.
@@ -412,7 +466,7 @@ def _to_tensorflow(args, kwargs=None):
     return _convert(_array_to_tensorflow, args, kwargs)
 
 
-def _to_interface(args, array_interface, device=None):
+def _to_interface(args, array_interface, device=None) -> Any:
     """
     Convert a list of arguments to a given array interface.
 

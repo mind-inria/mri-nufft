@@ -1,20 +1,24 @@
 """Interface to the GPU NUFFT library."""
 
-import numpy as np
 import warnings
+from functools import cached_property
+from typing import Any
+
+import numpy as np
 from numpy.typing import NDArray
 
-from mrinufft.operators.base import FourierOperatorBase, _ToggleGradPlanMixin
-from mrinufft._utils import proper_trajectory
 from mrinufft._array_compat import (
-    get_array_module,
+    _array_to_numpy,
     auto_cast,
+    get_array_module,
     is_cuda_array,
     is_host_array,
-    with_numpy_cupy,
     with_numpy,
-    _array_to_numpy,
+    with_numpy_cupy,
 )
+from mrinufft._utils import proper_trajectory
+from mrinufft.operators.base import FourierOperatorBase, _ToggleGradPlanMixin
+from mrinufft.operators.toeplitz import _GramOpGpuMixin
 
 GPUNUFFT_AVAILABLE = True
 try:
@@ -24,8 +28,8 @@ except ImportError:
 
 CUPY_AVAILABLE = True
 try:
-    import cupyx as cx
     import cupy as cp
+    import cupyx as cx
 except ImportError:
     CUPY_AVAILABLE = False
 
@@ -37,7 +41,7 @@ def _allocator(size):
     return cp.cuda.PinnedMemoryPointer(mem, offset=0)
 
 
-def make_pinned_smaps(smaps):
+def make_pinned_smaps(smaps: NDArray) -> NDArray:
     """Make pinned smaps from smaps.
 
     Parameters
@@ -50,8 +54,6 @@ def make_pinned_smaps(smaps):
     np.ndarray or None
         the pinned sensitivity maps
     """
-    if smaps is None:
-        return None
     smaps_ = smaps.T.reshape(-1, smaps.shape[0])
     cp.cuda.set_pinned_memory_allocator(_allocator)
     pinned_smaps = cx.empty_pinned(smaps_.shape, dtype=np.complex64, order="F")
@@ -78,20 +80,20 @@ class RawGpuNUFFT:
 
     def __init__(
         self,
-        samples,
-        shape,
-        n_coils=1,
-        density_comp=None,
-        kernel_width=3,
-        sector_width=8,
-        osf=2,
-        upsampfac=None,
-        balance_workload=True,
-        smaps=None,
-        pinned_smaps=None,
-        pinned_image=None,
-        pinned_kspace=None,
-        use_gpu_direct=False,
+        samples: NDArray,
+        shape: tuple[int, ...],
+        n_coils: int = 1,
+        density_comp: NDArray | None = None,
+        kernel_width: int = 3,
+        sector_width: int = 8,
+        osf: int = 2,
+        upsampfac: int | None = None,
+        balance_workload: bool = True,
+        smaps: NDArray | None = None,
+        pinned_smaps: NDArray | None = None,
+        pinned_image: NDArray | None = None,
+        pinned_kspace: NDArray | None = None,
+        use_gpu_direct: bool = False,
         **kwargs,
     ):
         """Initialize the 'NUFFT' class.
@@ -180,6 +182,7 @@ class RawGpuNUFFT:
                     (n_coils, len(samples)),
                     dtype=np.complex64,
                 )
+        # Pinned host buffers (None when unused, e.g. with use_gpu_direct).
         self.pinned_image = pinned_image
         self.pinned_kspace = pinned_kspace
         self.osf = osf
@@ -227,7 +230,10 @@ class RawGpuNUFFT:
             sensittivity maps
         """
         smaps_ = smaps.T.reshape(-1, smaps.shape[0])
-        np.copyto(self.pinned_smaps, smaps_)
+        if self.pinned_smaps is not None:
+            np.copyto(self.pinned_smaps, smaps_)
+        else:
+            raise ValueError("Pinned smaps is None, cannot update smaps.")
 
     def set_pts(self, samples, density=None):
         """Update the kspace locations and density compensation.
@@ -304,7 +310,10 @@ class RawGpuNUFFT:
         if kspace is None:
             kspace = self.pinned_kspace
             make_copy_back = True
-        np.copyto(self.pinned_image, self._reshape_image(image))
+        if self.pinned_image is not None:
+            np.copyto(self.pinned_image, self._reshape_image(image))
+        else:
+            raise ValueError("Pinned image is not initialized.")
         new_ksp = self.operator.op(
             self.pinned_image,
             kspace,
@@ -335,7 +344,10 @@ class RawGpuNUFFT:
         if image is None:
             image = self.pinned_image
             make_copy_back = True
-        np.copyto(self.pinned_kspace, coeffs)
+        if self.pinned_kspace is not None:
+            np.copyto(self.pinned_kspace, coeffs)
+        else:
+            raise ValueError("Pinned kspace is not initialized.")
         new_image = self.operator.adj_op(self.pinned_kspace, image, grid_data)
         if make_copy_back:
             new_image = np.copy(new_image)
@@ -373,7 +385,7 @@ class RawGpuNUFFT:
         return self._reshape_image(image, "adjoint")
 
 
-class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
+class MRIGpuNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
     """Interface for the gpuNUFFT backend.
 
     Parameters
@@ -396,7 +408,9 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
     smaps: np.ndarray default None
         Holds the sensitivity maps for SENSE reconstruction.
     n_trans: int, default =1
-        This has no effect for now.
+        Has no effect on ``op``/``adj_op`` (gpuNUFFT's C++ backend already
+        batches over all coils in a single call). Used to chunk the
+        ``gram_op`` (Toeplitz) loop instead: must divide ``n_coils``.
     kwargs: extra keyword args
         these arguments are passed to gpuNUFFT operator. This is used
         only in gpuNUFFT
@@ -405,6 +419,8 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
     backend = "gpunufft"
     available = GPUNUFFT_AVAILABLE and CUPY_AVAILABLE
     autograd_available = True
+
+    _samples: NDArray
 
     def __init__(
         self,
@@ -429,16 +445,20 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
         self.shape = shape
 
         self._samples = proper_trajectory(
-            samples.astype(np.float32, copy=False), normalize="unit"
+            _array_to_numpy(samples).astype(np.float32, copy=False), normalize="unit"
         )
         self.dtype = self.samples.dtype
         self.n_coils = n_coils
         self.n_batchs = n_batchs
+        if n_coils % n_trans != 0:
+            raise ValueError(f"n_trans={n_trans} must divide n_coils={n_coils}")
+        self.n_trans = n_trans
+        self.smaps_cached = False
         self.squeeze_dims = squeeze_dims
         self.compute_density(density)
         self.compute_smaps(smaps)
         self.raw_op = RawGpuNUFFT(
-            samples=self.samples,
+            samples=self._samples,
             shape=self.shape,
             n_coils=self.n_coils,
             density_comp=self.density,
@@ -465,12 +485,14 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
         """
         self.check_shape(image=data, ksp=coeffs)
         B, C, XYZ, K = self.n_batchs, self.n_coils, self.shape, self.n_samples
+        xp = get_array_module(data)
 
         op_func = self.raw_op.op
+
         if is_cuda_array(data):
             op_func = self.raw_op.op_direct
             if not self.raw_op.use_gpu_direct:
-                warnings.warn(
+                self.log.warning(
                     "Using direct GPU array without passing "
                     "`use_gpu_direct=True`, this is memory inefficient."
                 )
@@ -484,7 +506,9 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
             else:
                 op_func(data_[i], coeffs[i])
         if coeffs is None:
-            coeffs = get_array_module(data).stack(result)
+            # if B == 1 (most of the time) we can just add a dummy axis,
+            # and avoid the copy of stack
+            coeffs = result[0][None] if B == 1 else xp.stack(result)
         return self._safe_squeeze(coeffs)
 
     @with_numpy_cupy
@@ -505,12 +529,14 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
         """
         self.check_shape(image=data, ksp=coeffs)
         B, C, XYZ, K = self.n_batchs, self.n_coils, self.shape, self.n_samples
+        xp = get_array_module(coeffs)
 
         adj_op_func = self.raw_op.adj_op
+
         if is_cuda_array(coeffs):
             adj_op_func = self.raw_op.adj_op_direct
             if not self.raw_op.use_gpu_direct:
-                warnings.warn(
+                self.log.warning(
                     "Using direct GPU array without passing "
                     "`use_gpu_direct=True`, this is memory inefficient."
                 )
@@ -524,8 +550,42 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
             else:
                 adj_op_func(coeffs_[i], data[i])
         if data is None:
-            data = get_array_module(coeffs).stack(result)
+            # if B == 1 (most of the time) we can just add a dummy axis,
+            # and avoid the copy of stack
+            data = result[0][None] if B == 1 else xp.stack(result)
         return self._safe_squeeze(data)
+
+    def _get_single_raw_op(self):
+        """Return a coil-agnostic single-image/single-kspace raw operator.
+
+        Unlike ``raw_op`` (which bakes in ``n_coils`` and SENSE combination in
+        the underlying gpuNUFFT C++ operator), this is used for elementary
+        transforms that must be independent of coils/batches/smaps, such as
+        the Toeplitz kernel computation.
+        """
+        if getattr(self, "_raw_op_single", None) is None:
+            self._raw_op_single = RawGpuNUFFT(
+                samples=self._samples,
+                shape=self.shape,
+                n_coils=1,
+                density_comp=self.density,
+            )
+        return self._raw_op_single
+
+    def _adj_op(self, coeffs, image):
+        """Compute adjoint Non Uniform Fourier Transform in place."""
+        result = self._get_single_raw_op().adj_op(coeffs)
+        # results is F-ordered, we need to reshape it to C-order for the user
+
+        image[...] = result.reshape(image.shape)
+        return image
+
+    def _op(self, image, coeffs):
+        """Compute Non Uniform Fourier Transform in place."""
+        result = self._get_single_raw_op().op(image)
+        # results is F-ordered, we need to reshape it to C-order for the user
+        coeffs[...] = result.reshape(coeffs.shape)
+        return coeffs
 
     @property
     def uses_sense(self):
@@ -543,7 +603,7 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
 
         """
         # calling the parent setter
-        FourierOperatorBase.smaps.fset(self, new_smaps)
+        FourierOperatorBase.smaps.__set__(self, new_smaps)
         if self._smaps is not None and hasattr(self, "raw_op"):
             self.raw_op.set_smaps(smaps=new_smaps)
 
@@ -581,6 +641,11 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
             self._samples,
             density=self.density,
         )
+        if getattr(self, "_raw_op_single", None) is not None:
+            self._raw_op_single.set_pts(
+                self._samples,
+                density=self.density,
+            )
 
     @FourierOperatorBase.density.setter
     def density(self, new_density):
@@ -597,6 +662,13 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
                 self._samples,
                 density=new_density,
             )
+
+    @cached_property
+    def norm_factor(self):
+        """Return the normalization factor for the operator."""
+        # gpuNUFFT is already normalized at the C++ level,
+        # so we don't need to normalize it again.
+        return 1
 
     @classmethod
     def pipe(
@@ -700,13 +772,13 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
             grad_func = self._dc_host
         elif is_cuda_array(image_data) and is_cuda_array(obs_data):
             if B > 1 or (C > 1 and not self.uses_sense):
-                warnings.warn(
+                self.log.warning(
                     "Having all the batches / coils on GPU could be faster, "
                     "but is memory inefficient!"
                 )
             grad_func = super().data_consistency
             if not self.raw_op.use_gpu_direct:
-                warnings.warn(
+                self.log.warning(
                     "Using direct GPU array without passing "
                     "`use_gpu_direct=True`, this is memory inefficient."
                 )
@@ -740,3 +812,15 @@ class MRIGpuNUFFT(FourierOperatorBase, _ToggleGradPlanMixin):
     # data_consistency N / adj_op coil n
     #
     # This should bring some performance improvements, due to the asynchronous stuff.
+
+    def _get_toeplitz_kernel_gpu(self):
+        """Return a cached GPU copy of the (host-computed) Toeplitz kernel.
+
+        gpuNUFFT's samples/adj_op live on host memory, so the kernel from
+        `compute_toeplitz_kernel` is a host array; upload and cache a GPU
+        copy once instead of re-uploading it on every `gram_op` call.
+        """
+        if getattr(self, "_toeplitz_kernel_gpu_src", None) is not self._toeplitz_kernel:
+            self._toeplitz_kernel_gpu = cp.asarray(self._toeplitz_kernel)
+            self._toeplitz_kernel_gpu_src = self._toeplitz_kernel
+        return self._toeplitz_kernel_gpu
