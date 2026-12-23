@@ -91,7 +91,7 @@ def compute_toeplitz_kernel(
     _, _, irfftn = _get_fftns(xp)
     backup_density = None
     if nufft.density is not None:
-        backup_density = nufft.density.copy()
+        backup_density = nufft.density
         nufft.density = None
         backup_density_method = nufft._density_method
         nufft._density_method = None
@@ -461,8 +461,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
         if not toeplitz:
             return self.adj_op(self.op(data))
         data = auto_cast(data, self.cpx_dtype)
-        if self._toeplitz_kernel is None:
-            self.compute_toeplitz_kernel()
+        self._update_toeplitz_kernel()
         if is_host_array(self._toeplitz_kernel):
             self._toeplitz_kernel = cp.asarray(self._toeplitz_kernel)
         if self.uses_sense and is_cuda_array(data):
