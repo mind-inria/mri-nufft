@@ -82,6 +82,25 @@ if CUPY_AVAILABLE:
         "scatter_planes_kernel",
     )
 
+    # Around the FFTs of size N of the Toeplitz Gram operator, the phases are
+    # broadcast along each axis.
+    _toeplitz_modulate_kernel = cp.ElementwiseKernel(
+        "T image, T phase0, T phase1, T phase2",
+        "T modulated",
+        "modulated = image * (phase0 * phase1 * phase2);",
+        "toeplitz_modulate_kernel",
+    )
+
+    _toeplitz_accumulate_kernel = cp.ElementwiseKernel(
+        "T modulated, T phase0, T phase1, T phase2, float64 scale",
+        "T image",
+        """
+        image += modulated * conj(phase0 * phase1 * phase2)
+                 * typename T::value_type(scale);
+        """,
+        "toeplitz_accumulate_kernel",
+    )
+
 
 # Load CSS4 colors
 # List of CSS colors, as int, encoding #AARRGGBB
