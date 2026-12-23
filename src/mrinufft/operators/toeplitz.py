@@ -1,8 +1,8 @@
 """Toeplitz approximation of the Auto-adjoint operator for NUFFT."""
 
 import os
-from functools import cached_property, partial
-from itertools import product
+from functools import cached_property, partial, reduce
+from itertools import combinations_with_replacement, product
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -26,6 +26,7 @@ if CUPY_AVAILABLE:
     import cupy as cp
     from mrinufft.operators.gpu_utils import (
         _coil_combine_kernel,
+        _hermitian_product_kernel,
         _toeplitz_accumulate_kernel,
         _toeplitz_modulate_kernel,
     )
@@ -308,6 +309,19 @@ def apply_toeplitz_kernel(
     return result[tl_corner].reshape(img_shape)
 
 
+def _get_split_phases(shape, dtype, xp):
+    """Modulation of the even and odd bins for the 3 last axes of an image.
+
+    See `_apply_toeplitz_kernel_split`. In 2D the first axis is a dummy one.
+    """
+    phases = []
+    for axis, n in enumerate((1,) * (3 - len(shape)) + tuple(shape)):
+        odd = np.exp(-1j * np.pi * np.arange(n) / n).astype(dtype)
+        odd = xp.asarray(odd.reshape([n if a == axis else 1 for a in range(3)]))
+        phases.append((xp.ones_like(odd), odd))
+    return phases
+
+
 def _apply_toeplitz_kernel_split(image, toeplitz_kernel, phases, tmp, out):
     """Apply the 3D Toeplitz kernel on GPU, without the zero-padded array.
 
@@ -338,6 +352,134 @@ def _apply_toeplitz_kernel_split(image, toeplitz_kernel, phases, tmp, out):
         # norm="forward" does not scale the inverse transform.
         conv = ifftn(ksp, axes=axes, norm="forward", overwrite_x=True)
         _toeplitz_accumulate_kernel(conv, *modulation, 1 / toeplitz_kernel.size, out)
+
+
+def _get_gram_module(nufft):
+    """Array module computing the Gram operator of the wrappers of ``nufft``."""
+    return cp if isinstance(nufft, _GramOpGpuMixin) else np
+
+
+def _split_toeplitz_kernels(kernels, n_kernels, shape, dtype):
+    """Gather Toeplitz kernels, with the bins of each parity made contiguous.
+
+    Parameters
+    ----------
+    kernels: Iterable[NDArray]
+        ``n_kernels`` arrays of shape ``2 * shape``.
+
+    Returns
+    -------
+    NDArray
+        Of shape ``(2**d, n_kernels, *shape)``.
+    """
+    split = None
+    for i, kernel in enumerate(kernels):
+        if split is None:
+            xp = get_array_module(kernel)
+            split = xp.empty((2 ** len(shape), n_kernels, *shape), dtype=dtype)
+        for p, parity in enumerate(product((0, 1), repeat=len(shape))):
+            split[p, i] = kernel[tuple(slice(q, None, 2) for q in parity)]
+    return split
+
+
+def _hermitian_product(upper, vectors):
+    """Multiply by a Hermitian matrix at every point, given its upper triangle."""
+    rank = len(vectors)
+    if is_cuda_array(vectors):
+        size = vectors[0].size
+        _hermitian_product_kernel(rank)(upper, size, vectors, size=size)
+        return vectors
+    out = np.zeros_like(vectors)
+    for value, (row, col) in zip(upper, combinations_with_replacement(range(rank), 2)):
+        out[row] += value * vectors[col]
+        if row != col:
+            out[col] += value.conj() * vectors[row]
+    return out
+
+
+def _apply_split_toeplitz_kernels(images, kernels, phases, coupled=False):
+    """Apply the Toeplitz kernels of several images.
+
+    This is the split FFT of `_apply_toeplitz_kernel_split`, for a batch of images of
+    any dimension on CPU or GPU.
+
+    Parameters
+    ----------
+    images: NDArray
+        Images of shape ``(L, *XYZ)``.
+    kernels: NDArray
+        See `_split_toeplitz_kernels`. One kernel per image, or if ``coupled`` the
+        ``L * (L + 1) / 2`` ones of the upper triangle of the Hermitian matrix that
+        couples them, row by row.
+    phases: list[tuple[NDArray, NDArray]]
+        See `_get_split_phases`.
+    coupled: bool, default False
+        If the images are coupled.
+
+    Returns
+    -------
+    NDArray
+        Array of the shape of ``images``.
+    """
+    xp = get_array_module(images)
+    fftn, ifftn, _ = _get_fftns(xp)
+    ndim = images.ndim - 1
+    axes = tuple(range(1, images.ndim))
+    # norm="forward" does not scale the inverse transform.
+    scale = 1 / (len(kernels) * int(np.prod(images.shape[1:])))
+    out = xp.zeros_like(images)
+    for kernel, parity in zip(kernels, product((0, 1), repeat=ndim)):
+        parity = (0,) * (3 - ndim) + parity
+        modulation = [phase[p] for phase, p in zip(phases, parity)]
+        if ndim == 2:  # Without the dummy axis.
+            modulation = [phase[0] for phase in modulation]
+        if xp is np:
+            phase = reduce(np.multiply, modulation)
+            ksp = images * phase
+        else:
+            ksp = _toeplitz_modulate_kernel(images, *modulation)
+        ksp = fftn(ksp, axes=axes, overwrite_x=True)
+        if coupled:
+            ksp = _hermitian_product(kernel, ksp)
+        else:
+            ksp *= kernel
+        ksp = ifftn(ksp, axes=axes, norm="forward", overwrite_x=True)
+        if xp is np:
+            ksp *= phase.conj() * images.dtype.type(scale)
+            out += ksp
+        else:
+            _toeplitz_accumulate_kernel(ksp, *modulation, scale, out)
+    return out
+
+
+def _apply_per_coil(nufft, images, apply, xp):
+    """Apply a function to the images of every coil, combined if there are smaps.
+
+    Parameters
+    ----------
+    nufft: FourierOperatorBase
+        Operator with the batchs, the coils and the smaps.
+    images: NDArray
+        Images of shape ``(S, B, C, *XYZ)``, with ``C = 1`` if the operator uses smaps.
+    apply: Callable
+        Function of the images of a coil, of shape ``(S, *XYZ)``.
+    xp: ModuleType
+        Array module that ``apply`` works with.
+    """
+    out_xp = get_array_module(images)
+    out = out_xp.empty_like(images)
+    to_output = cp.asnumpy if out_xp is np and xp is not np else xp.asarray
+    for idx in np.ndindex(images.shape[1:3]):
+        image = xp.asarray(images[(slice(None), *idx)])
+        if nufft.uses_sense:
+            result = xp.zeros_like(image)
+            for smap in nufft.smaps:
+                smap = xp.asarray(smap).reshape(nufft.shape)
+                result += smap.conj() * apply(image * smap)
+        else:
+            result = apply(image)
+        out[(slice(None), *idx)] = to_output(result)
+    return out
 
 
 class _GramOpGpuMixin(FourierOperatorBase):
@@ -398,14 +540,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
 
     @cached_property
     def _split_phases(self):
-        """Modulation of the even and odd bins, see `_apply_toeplitz_kernel_split`."""
-        phases = []
-        for axis, n in enumerate(self.shape):
-            odd = np.exp(-1j * np.pi * np.arange(n) / n).astype(self.cpx_dtype)
-            shape = [n if a == axis else 1 for a in range(self.ndim)]
-            odd = cp.asarray(odd.reshape(shape))
-            phases.append((cp.ones_like(odd), odd))
-        return phases
+        return _get_split_phases(self.shape, self.cpx_dtype, cp)
 
     @property
     def _gram_splits_fft(self):

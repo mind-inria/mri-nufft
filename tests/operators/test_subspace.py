@@ -2,7 +2,7 @@
 
 import numpy as np
 import numpy.testing as npt
-from pytest import fixture
+from pytest import fixture, mark
 
 from helpers import (
     from_interface,
@@ -191,6 +191,30 @@ def test_data_consistency(
         atol = 1e-3
         rtol = 1e-2
     npt.assert_allclose(res, res2, atol=atol, rtol=rtol)
+
+
+@mark.parametrize("complex_basis", [False, True], ids=["real", "complex"])
+@parametrize_array_interface("numpy", "cupy")
+def test_subspace_gram(operator, array_interface, complex_basis):
+    """The Toeplitz Gram operator matches the direct one."""
+    nufft, basis = operator[0]._fourier_op, operator[2]
+    if complex_basis:
+        basis = basis * np.exp(1j * np.linspace(0, 3, basis.size)).reshape(basis.shape)
+    subspace_op = MRISubspace(nufft, basis.astype(nufft.cpx_dtype))
+
+    shape = nufft.img_full_shape
+    shape = (shape[0], subspace_op.n_coeffs, *shape[1:])
+    rng = np.random.default_rng(0)
+    image = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    image = to_interface(image.astype(nufft.cpx_dtype), array_interface)
+
+    direct = from_interface(subspace_op.gram_op(image, toeplitz=False), array_interface)
+    gram = from_interface(subspace_op.gram_op(image), array_interface)
+    assert np.isrealobj(subspace_op._toeplitz_kernel) != complex_basis
+    assert gram.shape == direct.shape
+    # gpuNUFFT is less accurate.
+    rtol = 5e-2 if nufft.backend == "gpunufft" else 1e-3
+    assert np.linalg.norm(gram - direct) < rtol * np.linalg.norm(direct)
 
 
 def test_data_consistency_readonly(operator, image_data, kspace_data):
