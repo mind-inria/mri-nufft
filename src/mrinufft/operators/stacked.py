@@ -484,25 +484,39 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
                 "backend should either be a 2D cufinufft operator or None."
             )
         # Smaps support
+        self.smaps_cached = smaps_cached
         self.smaps = smaps
-        self.smaps_cached = False
-        if smaps is not None:
-            if not (is_host_array(smaps) or is_cuda_array(smaps)):
-                raise ValueError(
-                    "Smaps should be either a C-ordered ndarray, or a GPUArray."
-                )
-            if smaps_cached:
-                self.log.warning(
-                    "%s used on gpu for smaps.",
-                    sizeof_fmt(smaps.size * np.dtype(self.cpx_dtype).itemsize),
-                )
-                self.smaps = cp.array(
-                    smaps, order="C", copy=False, dtype=self.cpx_dtype
-                )
-                self.smaps_cached = True
-            else:
-                self.smaps = pin_memory(smaps.astype(self.cpx_dtype))
-                self._smap_d = cp.empty(self.shape, dtype=self.cpx_dtype)
+
+    @FourierOperatorBase.smaps.setter
+    def smaps(self, new_smaps):
+        """Update the smaps.
+
+        They are stored on the GPU if ``smaps_cached`` is set or if they already
+        are on it, and in pinned memory otherwise.
+        """
+        if new_smaps is None:
+            self._smaps = None
+            return
+        if not (is_host_array(new_smaps) or is_cuda_array(new_smaps)):
+            raise ValueError(
+                "Smaps should be either a C-ordered ndarray, or a GPUArray."
+            )
+        if new_smaps.shape[1:] != self.shape:
+            raise ValueError("Smaps should match image shape.")
+        if len(new_smaps) != self.n_coils:
+            self.n_coils = len(new_smaps)
+            self.log.warning("updating number of coils via Smaps.")
+        if self.smaps_cached or is_cuda_array(new_smaps):
+            self.log.warning(
+                "%s used on gpu for smaps.",
+                sizeof_fmt(new_smaps.size * np.dtype(self.cpx_dtype).itemsize),
+            )
+            self._smaps = cp.array(
+                new_smaps, order="C", copy=None, dtype=self.cpx_dtype
+            )
+            self.smaps_cached = True
+        else:
+            self._smaps = pin_memory(new_smaps.astype(self.cpx_dtype, copy=False))
 
     @cached_property
     def norm_factor(self) -> float:

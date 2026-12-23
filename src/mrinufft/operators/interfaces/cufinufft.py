@@ -333,7 +333,6 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                     self._smaps = pin_memory(
                         new_smaps.astype(self.cpx_dtype, copy=False)
                     )
-                    self._smap_d = cp.empty(self.shape, dtype=self.cpx_dtype)
                 else:
                     # The device-data paths H2D-copy straight from this pinned
                     # buffer (async, as it is pinned) and return without

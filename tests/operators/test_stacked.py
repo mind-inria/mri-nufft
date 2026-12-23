@@ -249,3 +249,26 @@ def test_stack_update_samples(stacked_class):
     image = image_from_op(expected)
     ksp = expected.op(image)
     npt.assert_allclose(updated.op(image), ksp, atol=1e-4 * np.abs(ksp).max())
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("smaps_interface", ["numpy", "cupy"])
+def test_stacked_smaps_cached(smaps_interface):
+    """Smaps kept on the GPU give the same results as smaps in host memory."""
+    samples, shape = CasesTrajectories().case_radial2D()
+    shape3d = (*shape, 14)
+    smaps = random_smaps(4, shape3d)
+    kwargs = dict(shape=shape3d, z_index=np.arange(14), n_coils=4, n_trans=2)
+    host = MRIStackedNUFFTGPU(samples, smaps=smaps, **kwargs)
+    cached = MRIStackedNUFFTGPU(
+        samples,
+        smaps=to_interface(smaps, smaps_interface),
+        smaps_cached=smaps_interface == "numpy",
+        **kwargs,
+    )
+    assert cached.smaps_cached and not host.smaps_cached
+    image, kspace = image_from_op(host), kspace_from_op(host)
+    npt.assert_allclose(cached.op(image), host.op(image), rtol=1e-5, atol=1e-6)
+    npt.assert_allclose(
+        cached.adj_op(kspace), host.adj_op(kspace), rtol=1e-5, atol=1e-6
+    )
