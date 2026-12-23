@@ -9,6 +9,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from mrinufft._array_compat import (
+    Array,
     CUPY_AVAILABLE,
     _array_to_cupy,
     _array_to_numpy,
@@ -86,7 +87,7 @@ class RawCufinufftPlan:
 
     def __init__(
         self,
-        samples: NDArray,
+        samples: Array,
         shape: tuple[int, ...],
         n_trans: int = 1,
         eps: float = 1e-6,
@@ -131,7 +132,7 @@ class RawCufinufftPlan:
         )
         self.plans[typ]._nk = 0  # no type3 points.
 
-    def _set_pts(self, typ, samples: NDArray):
+    def _set_pts(self, typ, samples: Array):
         plan = self.grad_plan if typ == "grad" else self.plans[typ]
         if plan is None:
             raise ValueError(f"Plan of type {typ} has not been initialized.")
