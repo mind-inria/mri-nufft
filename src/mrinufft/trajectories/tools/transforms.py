@@ -240,7 +240,13 @@ def orient(
         axis_vector[axis] = 1
     else:
         axis_vector = np.asarray(axis, dtype=float)
-    axis_vector = axis_vector / nl.norm(axis_vector)
+    axis_norm = nl.norm(axis_vector)
+    if not np.isfinite(axis_norm) or axis_norm == 0:
+        raise ValueError(
+            "`axis` must be a finite, non-zero vector; specify it explicitly "
+            "if the first shot ends at the origin."
+        )
+    axis_vector = axis_vector / axis_norm
 
     # Rotate initial trajectory
     for i, direction in enumerate(directions):
