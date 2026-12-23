@@ -4,6 +4,7 @@ import logging
 
 import numpy as np
 import numpy.testing as npt
+import pytest
 from pytest import fixture, importorskip, mark, raises
 from helpers import (
     CasesTrajectories,
@@ -168,6 +169,22 @@ def test_explicit_interpolators(container):
     npt.assert_allclose(
         np.ravel(operator.op(image)), np.ravel(expected), rtol=1e-4, atol=1e-4
     )
+
+
+@mark.backend("cufinufft")
+def test_explicit_interpolators_device():
+    """Explicit interpolators stay on their device, whichever the readout time."""
+    cp = pytest.importorskip("cupy")
+    samples, shape = CasesTrajectories().case_random2D()
+    nufft = get_operator("cufinufft")(samples, shape)
+    B = cp.ones((len(samples), 3), dtype=np.complex64)
+    C = cp.ones((3, *shape), dtype=np.complex64)
+    for readout_time in (None, np.linspace(0, 1e-2, len(samples))):
+        operator = nufft.with_off_resonance_correction(
+            interpolator=(B, C), readout_time=readout_time
+        )
+        assert isinstance(operator.B, cp.ndarray)
+        assert isinstance(operator.C, cp.ndarray)
 
 
 def _brain_like_complex_field(shape=(24, 24, 24)):
