@@ -528,11 +528,10 @@ def _check_accuracy(
 def _get_svds(
     xp, partial_svd
 ) -> Callable[[NDArray, int], tuple[NDArray, NDArray, NDArray]]:
-    if partial_svd:
-        if xp.__name__ == "cupy":
-            from cupyx.scipy.sparse.linalg import svds
-        else:
-            from scipy.sparse.linalg import svds
+    # The partial SVD of cupy breaks down if L exceeds the numerical rank, which the
+    # default L does: it returns arbitrary vectors instead of the leading ones.
+    if partial_svd and xp.__name__ != "cupy":
+        from scipy.sparse.linalg import svds
     else:
 
         def svds(x, n):
@@ -567,7 +566,7 @@ def compute_svd_coefficients(
     ${base_params}
     partial_svd: bool, default True
         If True, only compute the L components required for the estimation, not
-        the full SVD.
+        the full SVD. On GPU the full SVD is always computed.
 
     ${returns}
 
