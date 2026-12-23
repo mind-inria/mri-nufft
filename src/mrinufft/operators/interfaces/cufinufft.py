@@ -71,15 +71,22 @@ def _is_page_locked(ptr: int, nbytes: int) -> bool:
     )
 
 
-def _plan_opts(
-    typ: int, gpu_method: int | tuple[int, int] = 0, **kwargs
-) -> dict[str, Any]:
-    """Select the cufinufft options of the plan of type ``typ``."""
+def _create_plan(
+    typ: int, *args, gpu_method: int | tuple[int, int] | None = None, **kwargs
+) -> "Plan":
+    """Create the cufinufft plan of type ``typ``, see `MRICufiNUFFT` for the method."""
+    if gpu_method is None:
+        try:
+            return _create_plan(typ, *args, gpu_method=(3, 2), **kwargs)
+        except RuntimeError:
+            # The kernel may not fit in the shared memory (3D and small eps), only
+            # the automatic choice then falls back on another method.
+            gpu_method = 0
     if gpu_method == 3:  # Only exists for spreading.
         gpu_method = (3, 0)
     if not isinstance(gpu_method, int):
         gpu_method = gpu_method[typ - 1]
-    return {"gpu_method": gpu_method, **kwargs}
+    return Plan(typ, *args, gpu_method=gpu_method, **kwargs)
 
 
 class RawCufinufftPlan:
@@ -122,13 +129,13 @@ class RawCufinufftPlan:
         return plan
 
     def _make_plan(self, typ, **kwargs):
-        self.plans[typ] = Plan(
+        self.plans[typ] = _create_plan(
             typ,
             self.shape,
             self.n_trans,
             self.eps,
             dtype=DTYPE_R2C[str(self._dtype)],
-            **_plan_opts(typ, **kwargs),
+            **kwargs,
         )
         self.plans[typ]._nk = 0  # no type3 points.
 
@@ -218,10 +225,12 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         non-blocking CUDA streams. This overlaps H2D/D2H copies with
         cufinufft compute across batches, at the cost of extra pinned
         host buffers and device buffers (roughly 2x the per-batch memory).
-    gpu_method: int or tuple[int, int], default 0
+    gpu_method: int or tuple[int, int], optional
         Spreading and interpolation method of cufinufft, for both types of
         transforms or as a ``(type 1, type 2)`` pair. ``0`` lets cufinufft choose.
         ``3`` (output driven) only exists for type 1, type 2 then uses ``0``.
+        The default is ``(3, 2)``, or ``0`` if the GPU does not have enough shared
+        memory for it.
     kwargs :
         Extra kwargs for the raw cufinufft operator
 
@@ -233,10 +242,9 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
     n_coils, img_shape) for op (type2) and (n_batch, n_coils, n_samples) for
     adjoint (type1). and in contiguous memory order.
 
-    Most of the time is spent in cufinufft, and depends on its options:
-    ``gpu_method=(3, 2)`` is usually faster than the default for 3D data, notably
-    for the adjoint. If a relative error of 1e-4 is acceptable, combine it with
-    ``eps=1e-4, upsampfac=1.25``, which also reduces the memory used.
+    Most of the time is spent in cufinufft, and depends on its options. If a
+    relative error of 1e-4 is acceptable, ``eps=1e-4, upsampfac=1.25`` is faster
+    in 3D and reduces the memory used.
 
     For now only single precision (float32 and complex64) is supported
 
@@ -1270,14 +1278,14 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         )
 
     def _make_plan_grad(self, **kwargs):
-        self.raw_op.grad_plan = Plan(
+        self.raw_op.grad_plan = _create_plan(
             2,
             self.shape,
             self.n_trans,
             self.raw_op.eps,
             dtype=DTYPE_R2C[str(self.samples.dtype)],
             isign=1,
-            **_plan_opts(2, **{**self.raw_op.plan_kwargs, **kwargs}),
+            **{**self.raw_op.plan_kwargs, **kwargs},
         )
         self.raw_op._set_pts("grad", self._samples)
 
