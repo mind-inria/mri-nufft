@@ -322,3 +322,35 @@ def test_async_transfer_matches_sync(config):
     )
     npt.assert_equal(image, image_ref)
     npt.assert_equal(kspace, kspace_ref)
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("pinned", [False, True], ids=["pageable", "pinned"])
+def test_async_transfer_shared_arrays(monkeypatch, pinned):
+    """Arrays page-locked by another operator, or by the user, are not a fallback."""
+    from mrinufft._array_compat import pin_memory
+    from mrinufft.operators.interfaces.cufinufft import MRICufiNUFFT
+
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    ops = [
+        get_operator("cufinufft")(
+            samples.astype(np.float32), shape, n_coils=4, async_transfer=True
+        )
+        for _ in range(2)
+    ]
+    image, kspace = image_from_op(ops[0]), kspace_from_op(ops[0])
+    if pinned:
+        image, kspace = pin_memory(image), pin_memory(kspace)
+
+    locked = []
+    host_register = MRICufiNUFFT._host_register
+
+    def spy(self, *args, **kwargs):
+        locked.append(host_register(self, *args, **kwargs))
+        return locked[-1]
+
+    monkeypatch.setattr(MRICufiNUFFT, "_host_register", spy)
+    results = [(op.op(image), op.adj_op(kspace)) for op in ops]
+    assert len(locked) == 8 and all(locked)
+    npt.assert_allclose(results[0][0], results[1][0], rtol=1e-6, atol=1e-6)
+    npt.assert_allclose(results[0][1], results[1][1], rtol=1e-6, atol=1e-6)

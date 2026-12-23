@@ -3,6 +3,7 @@
 import weakref
 from contextlib import contextmanager
 from functools import cached_property
+from typing import ClassVar
 
 import numpy as np
 from numpy.typing import NDArray
@@ -50,6 +51,16 @@ OPTS_FIELD_DECODE = {
 }
 
 DTYPE_R2C = {"float32": "complex64", "float64": "complex128"}
+
+
+def _is_page_locked(ptr: int, nbytes: int) -> bool:
+    """Check that both ends of a host buffer are page-locked."""
+    ends = (ptr, ptr + nbytes - 1)
+    memory_type_host = 1  # cudaMemoryTypeHost, 0 is for pageable memory.
+    return all(
+        cp.cuda.runtime.pointerGetAttributes(end).type == memory_type_host
+        for end in ends
+    )
 
 
 class RawCufinufftPlan:
@@ -210,6 +221,10 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
     available = CUFINUFFT_AVAILABLE and CUPY_AVAILABLE
     autograd_available = True
 
+    # Host memory page-locked by `_host_register`, as {(address, size): finalizer}.
+    # Page-locking is process-wide, hence shared by all the operators.
+    _host_registry: ClassVar[dict[tuple[int, int], weakref.finalize]] = {}
+
     def __init__(
         self,
         samples,
@@ -241,7 +256,6 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         self.n_batchs = n_batchs
         self.n_trans = n_trans
         self.async_transfer = async_transfer
-        self._host_registry = {}
         self.squeeze_dims = squeeze_dims
         self.n_coils = n_coils
         self.autograd_available = True
@@ -445,19 +459,29 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ``anchor`` (the array whose lifetime owns that memory -- ``arr``
         itself if not given explicitly) is garbage collected.
 
-        Returns True on success. On failure (e.g. the memory cannot be
-        pinned), returns False so the caller can fall back to the
-        synchronous path rather than silently doing unsafe transfers.
+        Returns True on success, including if the memory was already
+        page-locked, by another operator or by the user. On failure (e.g. the
+        memory cannot be pinned), returns False so the caller can fall back to
+        the synchronous path rather than silently doing unsafe transfers.
         """
         anchor = arr if anchor is None else anchor
         ptr = arr.ctypes.data
         key = (ptr, arr.nbytes)
-        fin = self._host_registry.get(key)
-        if fin is not None and fin.alive:
-            return True
+        # Copied, as a finalizer may remove its entry at any time.
+        for (start, size), fin in list(self._host_registry.items()):
+            if not fin.alive or ptr + arr.nbytes <= start or start + size <= ptr:
+                continue
+            if start <= ptr and ptr + arr.nbytes <= start + size:
+                return True
+            # Memory registered in part only can not be registered again.
+            self.log.warning("Overlapping host arrays, async_transfer is disabled.")
+            return False
         try:
             cp.cuda.runtime.hostRegister(ptr, arr.nbytes, 0)
-        except Exception:
+        except Exception as e:
+            if _is_page_locked(ptr, arr.nbytes):
+                return True
+            self.log.warning("async_transfer is disabled, page-locking failed: %s", e)
             return False
 
         registry = self._host_registry
