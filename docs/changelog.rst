@@ -17,6 +17,9 @@ New features
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
+- ``MRISubspace`` and ``MRIFourierCorrected`` have a Toeplitz Gram operator,
+  ``gram_op``, on CPU and GPU. With off-resonance, it approximates the exact Gram
+  operator up to the ``tol`` of ``compute_toeplitz_kernel``.
 
 Improvements
 ^^^^^^^^^^^^
@@ -79,8 +82,11 @@ Fixes
   of the smaps to the GPU before their memory is reused by new ones (:gh:`453`).
 - ``op`` of the ``cufinufft`` backend without smaps accepts an output array of shape
   ``(n_batchs, n_coils, n_samples)`` on the GPU (:gh:`453`).
-- The Toeplitz kernel of single precision operators is no longer computed and
-  stored in double precision (:gh:`454`).
+- The Toeplitz kernel of single precision ``cufinufft`` operators is no longer
+  computed and stored in double precision (:gh:`454`).
+- ``gram_op`` computes the Toeplitz kernel again if the samples or the density of
+  the operator changed, instead of using the previous one.
+- ``gram_op`` of ``MRIFourierCorrected`` ignored the off-resonance.
 
 1.7.0 (2026-12-03)
 ------------------

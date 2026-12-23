@@ -382,9 +382,8 @@ With :math:`\hat{K}` the Fourier transform of the kernel.
 
     - Multi-coil operators (e.g with coil sensitivities) wraps around the Gram Operator easily,but don’t have a global Toeplitz structure, however they have a “toeplitz-like structure” that can be used [9]_. It is not clear yet if this is more efficient than the classic SENSE operator, and is not implemented in MRI-NUFFT yet.
 
-    - For off-resonance correction, see [3]_, this is not implemented as well.
+    - The Gram operator is not Toeplitz with off-resonance or a subspace projection, but it can be computed with several Toeplitz operators, see :ref:`below <toeplitz-extended>`.
 
-      
 Computing the Toeplitz Kernel
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -410,6 +409,25 @@ where :math:`\boldsymbol{\omega}_m = 2\pi\boldsymbol{\nu}_m` are the sampling lo
 **Hermitian symmetry.** For real-valued weights :math:`\boldsymbol{w}`, the operator :math:`\boldsymbol{A^HWA}` is Hermitian, so :math:`K[-n] = K[n]^*`. This halves the work: only the half-space :math:`n_0 \geq 0` of the first axis is computed by modulation (the remaining sign combinations of the other axes), and the opposite half is filled by conjugate symmetry.
 
 The kernel is therefore built from :math:`2^{d-1}` adjoint NUFFTs (2 in 2D, 4 in 3D), each on the native :math:`N`-grid, covering every combination of inner/outer lags. Because the shifts land the zero lag at index :math:`[0, \dots, 0]` by construction, no post-hoc re-centering is needed. This scheme is exact for **any** trajectory but requires even grid sizes. See the detail of the implementation in :py:mod:`mrinufft.operators.toeplitz` module.
+
+.. _toeplitz-extended:
+
+Subspace projection and off-resonance
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Subspace projection.** With a temporal basis :math:`\boldsymbol{\Phi}` of rank :math:`K`, the Gram operator couples the coefficient images :math:`x_k` with :math:`K \times K` Toeplitz operators, whose weights are :math:`w_m \phi_k(t_m) \overline{\phi_{k'}(t_m)}`. In the Fourier domain, this is a product with a Hermitian matrix at every frequency: only the :math:`K(K+1)/2` kernels of its upper triangle are computed and stored. The cost does not depend on the number of frames.
+
+**Off-resonance.** The Gram operator depends on the pair of voxels through :math:`e^{(\overline{z}_n + z_{n'}) t_m}`, with :math:`z = -R_2^* + 2\imath\pi\Delta f`. A time segmentation of this term gives [3]_:
+
+.. math::
+
+    \boldsymbol{T} \approx \sum_{l=1}^L \boldsymbol{D}_l^H \boldsymbol{T}_l \boldsymbol{D}_l \quad\text{with } \boldsymbol{D}_l = \operatorname{diag}(e^{z t_l})
+
+where :math:`\boldsymbol{T}_l` is the Toeplitz operator of weights :math:`w_m b_l(t_m)`. The interpolators :math:`b_l` minimize the error over all the pairs of voxels. The off-resonance difference of two voxels spans twice the range of the field map, so that :math:`L` is about twice the number of interpolators required by the forward operator, but it only costs :math:`L` pairs of FFTs, and no NUFFT.
+
+.. warning::
+
+    The :math:`L` or :math:`K(K+1)/2` kernels are stored, each one with :math:`2^d` times the size of the image: in 3D they can take several GB. With off-resonance, their number increases with the range of the field map and the duration of the readout, and depends little on the ``tol`` parameter of :meth:`~mrinufft.operators.off_resonance.MRIFourierCorrected.compute_toeplitz_kernel`.
 
 
 
