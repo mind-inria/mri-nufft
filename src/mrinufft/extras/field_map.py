@@ -715,8 +715,11 @@ def _compute_gram_segments(
     def exponentials(times):
         return np.exp(np.outer(times, z))
 
-    def fit(times, segments):
-        E, Es = exponentials(times), exponentials(segments)
+    def get_segments(L):
+        return center + radius * np.cos(np.pi * (np.arange(L) + 0.5) / L)
+
+    def fit(E, segments):
+        Es = exponentials(segments)
         gram = np.abs((Es * h) @ Es.conj().T) ** 2
         rhs = np.abs((Es * h) @ E.conj().T) ** 2
         b = np.linalg.pinv(gram, rcond=1e-12, hermitian=True) @ rhs
@@ -728,13 +731,17 @@ def _compute_gram_segments(
     bandwidth = 2 * _time_bandwidth(z, t)
     max_L = 2 * int(np.ceil(bandwidth)) + 30
     # The number of segments is selected on fewer times than the readout has.
-    grid = center + radius * np.linspace(-1, 1, 8 * max_L)
-    for L in range(1, max_L + 1):
-        segments = center + radius * np.cos(np.pi * (np.arange(L) + 0.5) / L)
-        _, err = fit(grid, segments)
-        if err < tol:
-            break
-    else:
+    E = exponentials(center + radius * np.linspace(-1, 1, 8 * max_L))
+    too_low, L = 0, max_L
+    _, err = fit(E, get_segments(L))
+    while err < tol and L - too_low > 1:
+        middle = (too_low + L) // 2
+        _, middle_err = fit(E, get_segments(middle))
+        if middle_err < tol:
+            L, err = middle, middle_err
+        else:
+            too_low = middle
+    if err >= tol:
         logger.warning(
             "off-resonance: the Gram operator is approximated up to %.1e with %d "
             "segments, instead of %.1e.",
@@ -745,7 +752,9 @@ def _compute_gram_segments(
     logger.debug("off-resonance: Gram operator with %d segments, error %.1e", L, err)
     # By chunks, to bound the memory of the exponentials.
     n_chunks = 1 + t.size * z.size // _MAX_E_SIZE
-    b = [fit(chunk, segments)[0] for chunk in np.array_split(t, n_chunks)]
+    segments = get_segments(L)
+    chunks = np.array_split(t, n_chunks)
+    b = [fit(exponentials(chunk), segments)[0] for chunk in chunks]
     return segments, np.concatenate(b, axis=1)
 
 
