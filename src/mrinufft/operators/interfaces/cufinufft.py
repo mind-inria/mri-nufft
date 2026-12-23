@@ -1,6 +1,7 @@
 """Provides Operator for MR Image processing on GPU."""
 
 import weakref
+from contextlib import contextmanager
 from functools import cached_property
 
 import numpy as np
@@ -66,6 +67,7 @@ class RawCufinufftPlan:
         self.ndim = len(shape)
         self.eps = float(eps)
         self.n_trans = n_trans
+        self.plan_kwargs = kwargs
         self._dtype = samples.dtype
         # the first element is dummy to index type 1 with 1
         # and type 2 with 2.
@@ -1013,6 +1015,19 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
     @nvtx_mark()
     def _adj_op(self, coeffs_d, image_d):
         return self.raw_op.type1(coeffs_d, image_d)
+
+    @contextmanager
+    def _single_transform(self):
+        """Swap in plans of a single transform, those of ``raw_op`` run n_trans."""
+        raw_op = self.raw_op
+        if self.n_trans != 1:
+            self.raw_op = RawCufinufftPlan(
+                self._samples, self.shape, eps=raw_op.eps, **raw_op.plan_kwargs
+            )
+        try:
+            yield
+        finally:
+            self.raw_op = raw_op
 
     def data_consistency(self, image_data, obs_data):
         """Compute the data consistency estimation directly on gpu.

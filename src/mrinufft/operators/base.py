@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from functools import partial, cached_property
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import ClassVar, Literal, overload, Any, TYPE_CHECKING
 from collections.abc import Callable
 import logging
@@ -318,6 +318,13 @@ class FourierOperatorBase(ABC):
     @abstractmethod
     def _adj_op(self, coeffs: NDArray, image: NDArray) -> None:
         """Low level adjoint operator implementation."""
+
+    def _single_transform(self) -> AbstractContextManager:
+        """Context in which ``_op`` and ``_adj_op`` run a single transform.
+
+        To be overridden by backends whose plans always run ``n_trans`` of them.
+        """
+        return nullcontext()
 
     @with_numpy_cupy
     def gram_op(self, data: ArrayT, toeplitz: bool = True) -> ArrayT:

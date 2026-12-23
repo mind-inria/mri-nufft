@@ -259,8 +259,8 @@ def test_pinv_solver(operator, kspace_data, optim):
 @parametrize_array_interface("numpy", "cupy")
 def test_interface_gram(operator, array_interface, image_data):
     """Test the Gram (toeplitz) interface of the operator."""
-    if getattr(operator, "n_trans", 1) >= 2:
-        pytest.skip("Gram operator not implemented for n_trans >= 2")
+    if operator.backend == "finufft" and operator.n_trans >= 2:
+        pytest.skip("Toeplitz kernel not implemented for n_trans >= 2")
 
     image_data_ = to_interface(image_data.copy(), array_interface)
 

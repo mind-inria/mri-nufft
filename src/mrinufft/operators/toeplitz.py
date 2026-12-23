@@ -92,14 +92,15 @@ def compute_toeplitz_kernel(
 
     weights = weights.astype(dtype=nufft.cpx_dtype, copy=False)
 
-    if nufft.ndim == 2:
-        kernel = _compute_toep_2d(nufft, weights)
-    elif nufft.ndim == 3:
-        kernel = _compute_toep_3d(nufft, weights)
-    else:
-        raise ValueError(
-            f"Toeplitz kernel calculation not implemented for ndim={nufft.ndim}"
-        )
+    with nufft._single_transform():
+        if nufft.ndim == 2:
+            kernel = _compute_toep_2d(nufft, weights)
+        elif nufft.ndim == 3:
+            kernel = _compute_toep_3d(nufft, weights)
+        else:
+            raise ValueError(
+                f"Toeplitz kernel calculation not implemented for ndim={nufft.ndim}"
+            )
 
     # set back density
     if backup_density is not None:
@@ -263,21 +264,21 @@ def apply_toeplitz_kernel(
     if image.ndim == toeplitz_kernel.ndim:
         # add extra batch dimension
         image = image[None, ...]
-        batch_size = 1
-    elif image.ndim - 1 == toeplitz_kernel.ndim:
-        batch_size = image.shape[0]
-        toeplitz_kernel = toeplitz_kernel[None, ...]
-    else:
+    elif image.ndim - 1 != toeplitz_kernel.ndim:
         raise ValueError("Image and toeplitz_kernel must have compatible dimensions.")
 
+    padded_shape = (image.shape[0], *toeplitz_kernel.shape)
     if padded_array is None:
-        padded_array = xp.zeros((batch_size, *toeplitz_kernel.shape), dtype=image.dtype)
+        padded_array = xp.zeros(padded_shape, dtype=image.dtype)
     else:
-        if batch_size == 1 and padded_array.ndim != image.ndim:
+        if padded_array.ndim == toeplitz_kernel.ndim:
             # expand padded_array to have batch dimension
             padded_array = padded_array[None, :]
-        elif padded_array.shape != toeplitz_kernel.shape:
-            raise ValueError("padded_array shape must match toeplitz_kernel shape.")
+        if padded_array.shape != padded_shape:
+            raise ValueError(
+                f"padded_array should have shape {padded_shape}, "
+                f"got {padded_array.shape}."
+            )
         # padded_array is caller-provided scratch memory (e.g. cp.empty, reused
         # across calls): the padding region is not guaranteed to be zero, so it
         # must be cleared here or the "zero-padding" invariant the FFT
