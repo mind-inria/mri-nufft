@@ -16,6 +16,7 @@ from helpers import (
     kspace_from_op,
     param_backends,
     parametrize_array_interface,
+    random_smaps,
     to_interface,
 )
 
@@ -319,6 +320,87 @@ def test_orc_forward(orc_operator):
     assert_correlate(
         ksp.squeeze(), cp_matrix @ image.ravel(), slope_err=0.005, r_value_err=0.002
     )
+
+
+def test_orc_gram(orc_operator):
+    """The Toeplitz Gram operator matches the conjugate phase expression."""
+    orc_nufft, cp_matrix = orc_operator
+    # The segments only fit the field map in the mask.
+    image = np.where(_array_to_numpy(orc_nufft.mask), image_from_op(orc_nufft), 0)
+    gram = np.where(_array_to_numpy(orc_nufft.mask), orc_nufft.gram_op(image), 0)
+    ideal = cp_matrix.conj().T @ (cp_matrix @ image.ravel())
+    ideal = np.where(_array_to_numpy(orc_nufft.mask), ideal.reshape(image.shape), 0)
+    # gpuNUFFT is less accurate.
+    rtol = 2e-2 if orc_nufft.backend == "gpunufft" else 1e-3
+    assert np.linalg.norm(gram - ideal) < rtol * np.linalg.norm(ideal)
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))
+@mark.parametrize(
+    "n_batchs, n_coils, sense",
+    [(1, 1, False), (2, 3, False), (2, 3, True)],
+    ids=["single", "batch_coils", "batch_sense"],
+)
+@parametrize_array_interface("numpy", "cupy")
+def test_orc_gram_shapes(backend, n_batchs, n_coils, sense, array_interface):
+    """The Toeplitz Gram operator matches the direct one, with R2* and density."""
+    samples, shape = CasesTrajectories().case_random2D()
+    b0_map, r2s_map, mask = CasesB0maps().case_complex2D(N=shape[0], t2svalue=50.0)
+    orc_nufft = MRIFourierCorrected(
+        get_operator(backend)(
+            samples.astype(np.float32),
+            shape,
+            n_coils=n_coils,
+            n_batchs=n_batchs,
+            smaps=random_smaps(n_coils, shape) if sense else None,
+            density=np.linspace(0.5, 1, len(samples), dtype=np.float32),
+        ),
+        b0_map=b0_map,
+        r2star_map=r2s_map,
+        readout_time=np.linspace(0, 5e-3, len(samples), dtype=np.float32),
+        interpolator={"name": "mti", "n_bins": 1024},
+    )
+    image = image_from_op(orc_nufft)
+    direct = orc_nufft.gram_op(image, toeplitz=False)
+    gram = from_interface(
+        orc_nufft.gram_op(to_interface(image, array_interface)), array_interface
+    )
+    assert gram.shape == direct.shape
+    rtol = 5e-2 if backend == "gpunufft" else 1e-2
+    assert np.linalg.norm(gram - direct) < rtol * np.linalg.norm(direct)
+
+
+@mark.parametrize("tol", [1e-2, 1e-4])
+def test_gram_segments(tol):
+    """The interpolators of the Gram operator fit every pair of voxels."""
+    from mrinufft.extras.field_map import _compute_gram_segments
+
+    z = _brain_like_complex_field().ravel()
+    z = z[:: z.size // 100]
+    t = np.linspace(-14e-3, 14e-3, 300, dtype=np.float32)
+    times, b = _compute_gram_segments(z, t, tol=tol)
+    pairs = (z.conj()[:, None] + z).ravel()
+    exact = np.exp(np.outer(t, pairs))
+    residual = b.T @ np.exp(np.outer(times, pairs)) - exact
+    error = np.linalg.norm(residual, axis=1) / np.linalg.norm(exact, axis=1)
+    # The field map is binned for the fit.
+    assert error.max() < 2 * tol
+
+
+def test_gram_explicit_interpolators():
+    """Without a field map, the Gram operator uses the interpolators."""
+    samples, shape = CasesTrajectories().case_random2D()
+    b0_map, _ = make_b0map(shape)
+    readout_time = np.linspace(0, 5e-3, len(samples), dtype=np.float32)
+    B, C, _ = get_orc_factorization("svd")(b0_map, readout_time, mask=None)
+    orc_nufft = MRIFourierCorrected(
+        get_operator("finufft")(samples, shape), interpolator=(B, C)
+    )
+    image = image_from_op(orc_nufft)
+    direct = orc_nufft.adj_op(orc_nufft.op(image))
+    npt.assert_allclose(orc_nufft.gram_op(image), direct, rtol=1e-6)
+    with pytest.raises(ValueError, match="require a field map"):
+        orc_nufft.compute_toeplitz_kernel()
 
 
 def test_orc_adjoint(orc_operator):
