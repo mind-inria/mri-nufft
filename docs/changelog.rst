@@ -87,6 +87,8 @@ Fixes
 - ``gram_op`` computes the Toeplitz kernel again if the samples or the density of
   the operator changed, instead of using the previous one (:gh:`456`).
 - ``gram_op`` of ``MRIFourierCorrected`` ignored the off-resonance (:gh:`456`).
+- The density of the operator is no longer lost if its Toeplitz kernel cannot be
+  computed (:gh:`456`).
 
 1.7.0 (2026-12-03)
 ------------------

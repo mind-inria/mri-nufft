@@ -560,7 +560,7 @@ class MRIGpuNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
 
         Unlike ``raw_op`` (which bakes in ``n_coils`` and SENSE combination in
         the underlying gpuNUFFT C++ operator), this is used for elementary
-        transforms that must be independent of coils/batches/smaps, such as
+        transforms that must be independent of coils/batches/smaps/density, such as
         the Toeplitz kernel computation.
         """
         if getattr(self, "_raw_op_single", None) is None:
@@ -568,7 +568,6 @@ class MRIGpuNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                 samples=self._samples,
                 shape=self.shape,
                 n_coils=1,
-                density_comp=self.density,
             )
         return self._raw_op_single
 
@@ -632,7 +631,7 @@ class MRIGpuNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                 new_samples.astype(np.float32, copy=False), normalize="unit"
             )
         else:
-            self._samples = new_samples
+            self._samples = new_samples[...]
         # TODO: gpuNUFFT needs to sort the points twice in this case.
         # It could help to have access to directly sorted arrays from gpuNUFFT.
 
@@ -642,10 +641,7 @@ class MRIGpuNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             density=self.density,
         )
         if getattr(self, "_raw_op_single", None) is not None:
-            self._raw_op_single.set_pts(
-                self._samples,
-                density=self.density,
-            )
+            self._raw_op_single.set_pts(self._samples)
 
     @FourierOperatorBase.density.setter
     def density(self, new_density):
@@ -657,7 +653,8 @@ class MRIGpuNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             The density for the Fourier Operator.
         """
         if new_density is not None:
-            new_density = auto_cast(new_density, self.dtype)
+            # A new view, see the base class.
+            new_density = auto_cast(new_density, self.dtype)[...]
         self._density = new_density
         if hasattr(self, "raw_op"):  # edge case for init
             self.raw_op.set_pts(

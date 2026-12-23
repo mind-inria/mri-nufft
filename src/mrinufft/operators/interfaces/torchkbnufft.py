@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, cast, override
 
 import numpy as np
 from mrinufft.operators.base import FourierOperatorBase
@@ -243,6 +243,7 @@ class MRITorchKbNufft(FourierOperatorBase):
         import torchkbnufft as tkbn
 
         self._toeplitz_kernel = tkbn.calc_toeplitz_kernel(self._samples.t(), self.shape)
+        self._toeplitz_sources = (self.samples, self.density)
         return self._toeplitz_kernel
 
     @with_torch
@@ -255,9 +256,8 @@ class MRITorchKbNufft(FourierOperatorBase):
         if not hasattr(self, "_gram_op"):
             # initialize the toeplitz approximation for the gram operator.
             self._gram_op = tkbn.ToepNufft()
-        kernel = self._toeplitz_kernel
-        if kernel is None:
-            kernel = self.compute_toeplitz_kernel()
+        self._update_toeplitz_kernel()
+        kernel = cast("torch.Tensor", self._toeplitz_kernel)
         data = data.to(dtype=kernel.dtype, copy=False)
         smaps = self.smaps
         if smaps is not None:

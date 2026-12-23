@@ -90,33 +90,29 @@ def compute_toeplitz_kernel(
     """
     xp = get_array_module(nufft.samples)
     _, _, irfftn = _get_fftns(xp)
-    backup_density = None
-    if nufft.density is not None:
-        backup_density = nufft.density
-        nufft.density = None
-        backup_density_method = nufft._density_method
-        nufft._density_method = None
-    if weights is None and backup_density is not None:
-        weights = xp.astype(backup_density, dtype=nufft.cpx_dtype)
-    elif weights is None:
+    if weights is None:
+        weights = nufft.density
+    if weights is None:
         weights = xp.ones(nufft.n_samples, dtype=nufft.cpx_dtype)
 
     weights = weights.astype(dtype=nufft.cpx_dtype, copy=False)
 
-    with nufft._single_transform():
-        if nufft.ndim == 2:
-            kernel = _compute_toep_2d(nufft, weights)
-        elif nufft.ndim == 3:
-            kernel = _compute_toep_3d(nufft, weights)
-        else:
-            raise ValueError(
-                f"Toeplitz kernel calculation not implemented for ndim={nufft.ndim}"
-            )
+    # The density is already in the weights, and some ``_adj_op`` would apply it again.
+    # Not through the setter, as it is the same density that is set back.
+    density, nufft._density = nufft._density, None
+    try:
+        with nufft._single_transform():
+            if nufft.ndim == 2:
+                kernel = _compute_toep_2d(nufft, weights)
+            elif nufft.ndim == 3:
+                kernel = _compute_toep_3d(nufft, weights)
+            else:
+                raise ValueError(
+                    f"Toeplitz kernel calculation not implemented for ndim={nufft.ndim}"
+                )
+    finally:
+        nufft._density = density
 
-    # set back density
-    if backup_density is not None:
-        nufft.density = backup_density
-        nufft._density_method = backup_density_method
     # A numpy scalar would promote the kernel to double precision.
     scale = 1 / float(nufft.norm_factor)
 

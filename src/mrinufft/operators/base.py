@@ -426,8 +426,9 @@ class FourierOperatorBase(ABC):
     def _update_toeplitz_kernel(self) -> None:
         """Compute the Toeplitz kernel if needed.
 
-        That is if there is none, or if the samples or the density have been replaced
-        since it was computed.
+        That is if there is none, or if the samples or the density have been set since
+        it was computed. Changing the content of these arrays without setting them is
+        not detected.
         """
         if self._toeplitz_kernel is not None:
             if self._toeplitz_sources is None:
@@ -849,7 +850,9 @@ class FourierOperatorBase(ABC):
         elif len(new_density) != self.n_samples:
             raise ValueError("Density and samples should have the same length")
         else:
-            self._density = auto_cast(new_density, self.dtype)
+            # A new view, for `_update_toeplitz_kernel` to detect ``op.density *= w``,
+            # which sets the same array.
+            self._density = auto_cast(new_density, self.dtype)[...]
 
     @property
     def dtype(self):
@@ -893,7 +896,7 @@ class FourierOperatorBase(ABC):
 
         If unsafe is False, this is automatically handled.
         """
-        self._samples = new_samples
+        self._samples = new_samples[...]
 
     @property
     def n_samples(self) -> int:
