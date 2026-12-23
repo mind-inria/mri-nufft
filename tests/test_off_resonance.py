@@ -74,7 +74,7 @@ class CasesB0maps:
 
 @parametrize_array_interface("numpy", "cupy")
 @mark.parametrize("case", cases_of(CasesB0maps, "real2D", "complex2D"), ids=case_id)
-@mark.parametrize("method", ["svd-full", "mti", "mfi"])
+@mark.parametrize("method", ["svd", "svd-full", "mti", "mfi"])
 @mark.parametrize("L, lazy", [(40, True), (-1, True), (40, False)])
 def test_b0map_coeff(case, method, L, lazy, array_interface):
     """Test exponential approximation for B0 field only."""
@@ -88,7 +88,7 @@ def test_b0map_coeff(case, method, L, lazy, array_interface):
     E_full = np.exp(np.outer(tread, cpx_fieldmap[mask]))
 
     kwargs = {}
-    if method == "svd-full":  # Truncated SVD is flacky (esp. for cupy)
+    if method == "svd-full":
         kwargs["partial_svd"] = False
         method = "svd"
     B, C, _ = get_orc_factorization(method)(
