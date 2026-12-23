@@ -551,7 +551,9 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         weights hold the phase equivalent to a ``fftshift`` of the image, along
         with the normalization.
         """
-        if getattr(self, "_z_tables_src", None) is not self.z_index:
+        source = getattr(self, "_z_tables_src", None)
+        # Compare the values: ``z_index`` may have been changed in place.
+        if source is None or not np.array_equal(source, self.z_index):
             N = self.shape[-1]
             bins = (self.z_index - N // 2) % N
             weights = np.exp(2j * np.pi * (bins * (N // 2) % N) / N)
@@ -563,7 +565,7 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
                 cp.asarray(weights, dtype=self.cpx_dtype),
                 cp.asarray(planes, dtype=np.int64),
             )
-            self._z_tables_src = self.z_index
+            self._z_tables_src = self.z_index.copy()
         return self._z_tables
 
     def _stacked_op(self, coil_img_d, planes_d, ksp_d, overwrite_img=True):

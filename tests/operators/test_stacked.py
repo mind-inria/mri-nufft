@@ -305,3 +305,19 @@ def test_stacked_gpu_matches_cpu(array_interface, dim_z, z_index, sense, n_trans
             rtol=1e-3,
             atol=1e-4,
         )
+
+
+@mark.backend("cufinufft")
+def test_stacked_gpu_z_index_in_place():
+    """The operator follows the changes of ``z_index``, also in place."""
+    samples, shape = CasesTrajectories().case_random2D()
+    kwargs = dict(shape=(*shape, 14), n_coils=1)
+    operator = MRIStackedNUFFTGPU(samples, z_index=np.array([0, 4, 9]), **kwargs)
+    image, kspace = image_from_op(operator), kspace_from_op(operator)
+    operator.op(image)
+    operator.z_index[:] = [2, 13, 5]
+    ref = MRIStackedNUFFTGPU(samples, z_index=np.array([2, 13, 5]), **kwargs)
+    npt.assert_allclose(operator.op(image), ref.op(image), rtol=1e-5, atol=1e-6)
+    npt.assert_allclose(
+        operator.adj_op(kspace), ref.adj_op(kspace), rtol=1e-5, atol=1e-6
+    )
