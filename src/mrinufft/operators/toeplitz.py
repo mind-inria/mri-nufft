@@ -332,8 +332,9 @@ class _GramOpGpuMixin(FourierOperatorBase):
         i: int,
         data_batched: NDArray,
         smaps_batched: NDArray,
+        scale: float = 1.0,
     ):
-        """``img_d[b] += sum_t data_batched[t] * conj(smaps_batched[t])``.
+        """``img_d[b] += scale * sum_t data_batched[t] * conj(smaps_batched[t])``.
 
         A single custom kernel: conj, multiply and the reduction over the
         ``T`` coils all happen in one pass over memory, with no
@@ -348,7 +349,9 @@ class _GramOpGpuMixin(FourierOperatorBase):
         T = data_batched.shape[0]
         vol = data_batched[0].size
         b = (i * T) // self.n_coils
-        _coil_combine_kernel(data_batched, smaps_batched, b, T, vol, img_d, size=vol)
+        _coil_combine_kernel(
+            data_batched, smaps_batched, b, T, vol, scale, img_d, size=vol
+        )
 
     def _gram_op_raw_device(self, in_d, out_d, padded_array=None):
         """Apply the Toeplitz Gram operator on device to a (batched) image."""
