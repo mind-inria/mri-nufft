@@ -42,6 +42,8 @@ class MRITensorflowNUFFT(FourierOperatorBase):
     backend = "tensorflow"
     available = TENSORFLOW_AVAILABLE
 
+    _has_weighted_toeplitz = False
+
     def __init__(
         self,
         samples,

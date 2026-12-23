@@ -2,6 +2,7 @@
 
 import numpy as np
 import numpy.testing as npt
+import pytest
 from pytest import fixture, mark
 
 from helpers import (
@@ -12,6 +13,7 @@ from helpers import (
     to_interface,
 )
 from mrinufft import get_operator
+from mrinufft.extras import make_b0map
 from mrinufft.operators import MRISubspace
 from mrinufft.trajectories import initialize_2D_radial
 
@@ -215,6 +217,27 @@ def test_subspace_gram(operator, array_interface, complex_basis):
     # gpuNUFFT is less accurate.
     rtol = 5e-2 if nufft.backend == "gpunufft" else 1e-3
     assert np.linalg.norm(gram - direct) < rtol * np.linalg.norm(direct)
+
+    with pytest.raises(ValueError, match="Image shape"):
+        subspace_op.gram_op(image[..., :-2])
+
+
+def test_subspace_gram_off_resonance(backend):
+    """The Gram operator uses the direct method for off-resonance."""
+    samples, shape = case_multicontrast2D(Nt=4, N=32)
+    samples = samples.astype(np.float32)
+    b0_map, mask = make_b0map(shape)
+    orc_nufft = get_operator(backend)(samples, shape).with_off_resonance_correction(
+        b0_map=b0_map,
+        mask=mask,
+        readout_time=np.linspace(0, 1e-2, samples.size // 2, dtype=np.float32),
+    )
+    subspace_op = MRISubspace(orc_nufft, np.eye(4, dtype=np.float32)[:2])
+    image = np.ones((2, *shape), dtype=np.complex64)
+    direct = subspace_op.adj_op(subspace_op.op(image))
+    npt.assert_allclose(subspace_op.gram_op(image), direct, rtol=1e-4, atol=1e-5)
+    with pytest.raises(ValueError, match="not available for MRIFourierCorrected"):
+        subspace_op.compute_toeplitz_kernel()
 
 
 def test_data_consistency_readonly(operator, image_data, kspace_data):

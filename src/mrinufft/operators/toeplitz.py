@@ -352,6 +352,10 @@ def _apply_toeplitz_kernel_split(image, toeplitz_kernel, phases, tmp, out):
 
 def _get_gram_module(nufft):
     """Array module computing the Gram operator of the wrappers of ``nufft``."""
+    if not nufft._has_weighted_toeplitz:
+        raise ValueError(
+            f"The Toeplitz kernels are not available for {type(nufft).__name__}."
+        )
     return cp if isinstance(nufft, _GramOpGpuMixin) else np
 
 
@@ -464,17 +468,22 @@ def _apply_per_coil(nufft, images, apply, xp):
     """
     out_xp = get_array_module(images)
     out = out_xp.empty_like(images)
-    to_output = cp.asnumpy if out_xp is np and xp is not np else xp.asarray
+
+    def convert(array, module):
+        if module is get_array_module(array):
+            return array
+        return cp.asnumpy(array) if module is np else cp.asarray(array)
+
     for idx in np.ndindex(images.shape[1:3]):
-        image = xp.asarray(images[(slice(None), *idx)])
+        image = convert(images[(slice(None), *idx)], xp)
         if nufft.uses_sense:
             result = xp.zeros_like(image)
             for smap in nufft.smaps:
-                smap = xp.asarray(smap).reshape(nufft.shape)
+                smap = convert(smap, xp).reshape(nufft.shape)
                 result += smap.conj() * apply(image * smap)
         else:
             result = apply(image)
-        out[(slice(None), *idx)] = to_output(result)
+        out[(slice(None), *idx)] = convert(result, out_xp)
     return out
 
 

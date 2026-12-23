@@ -69,6 +69,8 @@ class MRITorchKbNufft(FourierOperatorBase):
     # Unlike the numpy base operator, smaps are kept as a tensor.
     _smaps: torch.Tensor | None  # ty: ignore[incompatible-attribute-override]
 
+    _has_weighted_toeplitz = False
+
     def __init__(
         self,
         samples,

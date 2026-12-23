@@ -370,6 +370,59 @@ def test_orc_gram_shapes(backend, n_batchs, n_coils, sense, array_interface):
     assert np.linalg.norm(gram - direct) < rtol * np.linalg.norm(direct)
 
 
+@mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))
+@mark.parametrize("case", ["background", "set_hz", "double"])
+def test_orc_gram_field_map(backend, case):
+    """The Toeplitz Gram operator matches the direct one for any valid field map."""
+    samples, shape = CasesTrajectories().case_random2D()
+    b0_map, mask = make_b0map(shape)
+    new_map = b0_map
+    if case == "background":
+        # As for the interpolators, only the values in the mask matter.
+        rng = np.random.default_rng(0)
+        noise = rng.uniform(-3000, 3000, shape).astype(np.float32)
+        b0_map = np.where(mask, b0_map, noise)
+    elif case == "double":
+        b0_map = 2j * np.pi * b0_map.astype(np.float64)
+    orc_nufft = MRIFourierCorrected(
+        get_operator(backend)(samples.astype(np.float32), shape),
+        b0_map=b0_map,
+        mask=mask,
+        readout_time=np.linspace(0, 5e-3, len(samples), dtype=np.float32),
+    )
+    if case == "set_hz":
+        orc_nufft.field_map = new_map / 2
+        assert np.iscomplexobj(orc_nufft.field_map)
+    image = image_from_op(orc_nufft)
+    direct = orc_nufft.adj_op(orc_nufft.op(image))
+    error = np.linalg.norm(orc_nufft.gram_op(image) - direct)
+    assert error < 5e-2 * np.linalg.norm(direct)
+
+    with pytest.raises(ValueError, match="Image shape"):
+        orc_nufft.gram_op(image[..., :-2])
+
+
+@mark.parametrize("backend", param_backends("stacked", "stacked-cufinufft"))
+def test_orc_gram_stacked(backend):
+    """The Gram operator uses the direct method over a stacked operator."""
+    samples, shape = CasesTrajectories().case_random2D()
+    shape = (*shape, 8)
+    kwargs = {"backend": "finufft"} if backend == "stacked" else {}
+    nufft = get_operator(backend)(
+        samples.astype(np.float32), shape, z_index=None, n_coils=1, smaps=None, **kwargs
+    )
+    b0_map, mask = make_b0map(shape)
+    readout_time = np.linspace(0, 5e-3, nufft.n_samples, dtype=np.float32)
+    orc_nufft = MRIFourierCorrected(
+        nufft, b0_map=b0_map, mask=mask, readout_time=readout_time
+    )
+    image = image_from_op(orc_nufft)
+    direct = orc_nufft.adj_op(orc_nufft.op(image))
+    npt.assert_allclose(orc_nufft.gram_op(image), direct, rtol=1e-4, atol=1e-5)
+    with pytest.raises(ValueError, match="Toeplitz kernels are not available"):
+        orc_nufft.compute_toeplitz_kernel()
+
+
 @mark.parametrize("tol", [1e-2, 1e-4])
 def test_gram_segments(tol):
     """The interpolators of the Gram operator fit every pair of voxels."""

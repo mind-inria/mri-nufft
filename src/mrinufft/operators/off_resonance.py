@@ -3,7 +3,7 @@
 from __future__ import annotations
 from collections.abc import Callable
 from scipy.ndimage import zoom
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mrinufft._array_compat import (
     CUPY_AVAILABLE,
@@ -88,6 +88,8 @@ class MRIFourierCorrected(FourierOperatorBase):
 
     """
 
+    _has_weighted_toeplitz = False
+
     def __init__(
         self,
         fourier_op: FourierOperatorBase,
@@ -167,6 +169,7 @@ class MRIFourierCorrected(FourierOperatorBase):
             return
         if field_map is None or readout_time is None:
             raise ValueError("field_map and readout_time are required.")
+        field_map: Any = get_complex_fieldmap_rad(field_map)
 
         xp = get_array_module(field_map)
         # Resize to match fourier shape
@@ -457,9 +460,15 @@ class MRIFourierCorrected(FourierOperatorBase):
             kernels, len(times), nufft.shape, nufft.dtype
         )
         self._toeplitz_times = _array_to_numpy(times).tolist()
-        (self._toeplitz_field_map,), _ = _to_numpy_cupy(
-            (self._field_map,), device=_get_device(self._toeplitz_kernel)
+        # Outside of the mask, the field map is clamped to its range in the mask, as for
+        # the interpolators: the segments are not fitted for other values.
+        (z, mask), _ = _to_numpy_cupy(
+            (self._field_map, self.mask), device=_get_device(self._toeplitz_kernel)
         )
+        zm = z if mask is None else z[mask.astype(bool)]
+        real = z.real.clip(zm.real.min(), zm.real.max())
+        imag = z.imag.clip(zm.imag.min(), zm.imag.max())
+        self._toeplitz_field_map = (real + 1j * imag).astype(nufft.cpx_dtype)
         self._toeplitz_sources = (self.samples, self.density)
         return self._toeplitz_kernel
 
@@ -473,8 +482,8 @@ class MRIFourierCorrected(FourierOperatorBase):
             N-D input image.
         toeplitz: bool, default True
             If True, use the Toeplitz kernels, see :meth:`compute_toeplitz_kernel`.
-            If False, or if the operator has explicit interpolators, use the direct
-            method.
+            If False, or if they are not available (explicit interpolators, stacked or
+            torchkbnufft operators), use the direct method.
 
         Returns
         -------
@@ -483,9 +492,11 @@ class MRIFourierCorrected(FourierOperatorBase):
         """
         from .toeplitz import _apply_per_coil, _get_split_phases
 
-        if not toeplitz or self._field_map is None:
-            return self.adj_op(self.op(data))
+        self.check_shape(image=data)
         nufft = self._fourier_op
+        has_kernels = self._field_map is not None and nufft._has_weighted_toeplitz
+        if not toeplitz or not has_kernels:
+            return self.adj_op(self.op(data))
         self._update_toeplitz_kernel()
         xp = get_array_module(self._toeplitz_kernel)
         phases = _get_split_phases(nufft.shape, nufft.cpx_dtype, xp)

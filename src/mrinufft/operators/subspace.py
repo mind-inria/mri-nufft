@@ -55,6 +55,8 @@ class MRISubspace(FourierOperatorBase):
 
     available = True
 
+    _has_weighted_toeplitz = False
+
     def __init__(
         self,
         fourier_op: FourierOperatorBase,
@@ -252,7 +254,8 @@ class MRISubspace(FourierOperatorBase):
             Subspace-projected image, as for ``op``.
         toeplitz: bool, default True
             If True, use the Toeplitz kernels, see :meth:`compute_toeplitz_kernel`.
-            If False, use the direct method.
+            If False, or if they are not available for the wrapped operator (stacked,
+            torchkbnufft or with off-resonance), use the direct method.
 
         Returns
         -------
@@ -265,9 +268,10 @@ class MRISubspace(FourierOperatorBase):
             _get_split_phases,
         )
 
-        if not toeplitz:
-            return self.adj_op(self.op(data))
+        self.check_shape(image=data)
         nufft = self._fourier_op
+        if not toeplitz or not nufft._has_weighted_toeplitz:
+            return self.adj_op(self.op(data))
         self._update_toeplitz_kernel()
         kernels = self._toeplitz_kernel
         xp = get_array_module(kernels)

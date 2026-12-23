@@ -195,6 +195,8 @@ class FourierOperatorBase(ABC):
 
     backend: ClassVar[str]
     available: ClassVar[bool]
+    # If a Toeplitz kernel can be computed for any weights, with ``_adj_op``.
+    _has_weighted_toeplitz: ClassVar[bool] = True
 
     #: Backend-specific low-level NUFFT object, when the backend has one.
     raw_op: Any
