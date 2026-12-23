@@ -345,6 +345,11 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ----------
         new_smaps: C-ordered ndarray or a GPUArray.
         """
+        if getattr(self, "_smaps", None) is not None:
+            # The device-data paths H2D-copy straight from the pinned smaps (async,
+            # as they are pinned) and return without syncing: let pending copies
+            # finish before the memory is overwritten or reused.
+            cp.cuda.get_current_stream().synchronize()
         if new_smaps is not None and hasattr(self, "smaps_cached"):
             C = new_smaps.shape[0]
             XYZ = new_smaps.shape[1:]
@@ -370,10 +375,6 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                         new_smaps.astype(self.cpx_dtype, copy=False)
                     )
                 else:
-                    # The device-data paths H2D-copy straight from this pinned
-                    # buffer (async, as it is pinned) and return without
-                    # syncing: let pending copies finish before overwriting it.
-                    cp.cuda.get_current_stream().synchronize()
                     np.copyto(self._smaps, new_smaps.astype(self.cpx_dtype, copy=False))
         else:
             self._smaps = new_smaps
@@ -670,6 +671,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         data = cp.asarray(data).reshape(B * C, *XYZ)
         if ksp_d is None:
             ksp_d = cp.empty((B * C, K), dtype=self.cpx_dtype)
+        ksp_d = ksp_d.reshape(B * C, K)
         for i in range((B * C) // T):
             self._op(
                 data[i * T : (i + 1) * T],

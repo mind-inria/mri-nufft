@@ -72,6 +72,10 @@ Fixes
 - ``MRIStackedNUFFTGPU`` accepts smaps on the GPU and ``smaps_cached=True``
   (:gh:`453`).
 - The off-resonance interpolators given on the GPU stay on it (:gh:`453`).
+- The ``cufinufft`` and ``stacked-cufinufft`` backends wait for the pending copies
+  of the smaps to the GPU before their memory is reused by new ones (:gh:`453`).
+- ``op`` of the ``cufinufft`` backend without smaps accepts an output array of shape
+  ``(n_batchs, n_coils, n_samples)`` on the GPU (:gh:`453`).
 
 1.7.0 (2026-12-03)
 ------------------

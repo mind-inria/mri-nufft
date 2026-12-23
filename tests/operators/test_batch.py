@@ -365,6 +365,53 @@ def test_async_transfer_slow_output(monkeypatch, func, stacked, sense):
 
 
 @mark.backend("cufinufft")
+@mark.parametrize("stacked", [False, True], ids=["cufinufft", "stacked-cufinufft"])
+def test_smaps_update_pending_op(stacked):
+    """The memory of the smaps is not reused before their copies to the GPU."""
+    import cupy as cp
+
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    if stacked:
+        shape = (*shape, 4)
+    smaps, other = random_smaps(4, shape), random_smaps(4, shape)
+    operator = get_operator("stacked-cufinufft" if stacked else "cufinufft")(
+        samples.astype(np.float32),
+        shape,
+        n_coils=4,
+        smaps=smaps,
+        **({"z_index": None} if stacked else {}),
+    )
+    image = cp.asarray(image_from_op(operator))
+    expected = operator.op(image).get()
+    # The operator returns before the end of the transform.
+    cp.cuda.get_current_stream().launch_host_func(lambda _: time.sleep(0.1), None)
+    kspace = operator.op(image)
+    for new_smaps in (None, other, None, other):
+        operator.smaps = new_smaps
+    npt.assert_allclose(kspace.get(), expected, rtol=1e-6, atol=1e-6)
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("sense", [False, True], ids=["calibless", "sense"])
+def test_op_output_on_device(sense):
+    """The output on the GPU can be given with the shape of the k-space."""
+    import cupy as cp
+
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    operator = get_operator("cufinufft")(
+        samples.astype(np.float32),
+        shape,
+        n_coils=4,
+        smaps=random_smaps(4, shape) if sense else None,
+    )
+    image = cp.asarray(image_from_op(operator))
+    output = cp.empty(operator.ksp_full_shape, dtype=operator.cpx_dtype)
+    expected = operator.op(image)
+    operator.op(image, output)
+    npt.assert_allclose(output.reshape(expected.shape).get(), expected.get())
+
+
+@mark.backend("cufinufft")
 @mark.parametrize("pinned", [False, True], ids=["pageable", "pinned"])
 def test_async_transfer_shared_arrays(monkeypatch, pinned):
     """Arrays page-locked by another operator, or by the user, are not a fallback."""

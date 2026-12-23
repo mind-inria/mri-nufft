@@ -501,6 +501,10 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         They are stored on the GPU if ``smaps_cached`` is set or if they already
         are on it, and in pinned memory otherwise.
         """
+        if getattr(self, "_smaps", None) is not None:
+            # The device-data paths return while copies from the pinned smaps are
+            # still queued: wait for them before their memory is reused.
+            cp.cuda.get_current_stream().synchronize()
         if new_smaps is None:
             self._smaps = None
             return
