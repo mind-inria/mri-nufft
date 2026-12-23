@@ -33,6 +33,13 @@ try:
     from cupyx.scipy import fft as cpfft
 except ImportError:
     CUPY_AVAILABLE = False
+else:
+    from mrinufft.operators.gpu_utils import (
+        _coil_combine_kernel,
+        _coil_multiply_kernel,
+        _gather_planes_kernel,
+        _scatter_planes_kernel,
+    )
 
 
 class MRIStackedNUFFT(FourierOperatorBase):
@@ -523,43 +530,96 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         """Norm factor of the operator."""
         return float(self.operator.norm_factor * np.sqrt(2))
 
-    @cached_property
-    def _bc_chunks(self):
-        """Precomputed ``(batch, coil)`` index chunks, one row per ``n_trans`` slice.
+    def _chunk_batches(self, i):
+        """Split the chunk ``i`` of ``n_trans`` coil images by batch.
 
-        ``n_batchs``/``n_coils``/``n_trans`` are fixed for the operator's
-        lifetime, so this is computed once instead of on every loop iteration.
+        Yields the batch, the slice of its coils, and their slice in the chunk.
         """
-        B, C, T = self.n_batchs, self.n_coils, self.n_trans
-        return np.arange(B * C).reshape(-1, T)
+        C, T = self.n_coils, self.n_trans
+        start, stop = i * T, (i + 1) * T
+        while start < stop:
+            b, c = divmod(start, C)
+            n = min(stop - start, C - c)
+            yield b, slice(c, c + n), slice(start - i * T, start - i * T + n)
+            start += n
 
-    @staticmethod
-    def _fftz(data):
-        """Apply FFT on z-axis."""
-        # sqrt(2) required for normalization
-        return cpfft.fftshift(
-            cpfft.fft(
-                cpfft.ifftshift(data, axes=-1),
-                axis=-1,
-                norm="ortho",
-                overwrite_x=True,
-            ),
-            axes=-1,
-        )
+    def _get_z_tables(self):
+        """Return the tables between the FFT along Z and the sampled planes.
 
-    @staticmethod
-    def _ifftz(data):
-        """Apply IFFT on z-axis."""
-        # sqrt(2) required for normalization
-        return cpfft.fftshift(
-            cpfft.ifft(
-                cpfft.ifftshift(data, axes=-1),
-                axis=-1,
-                norm="ortho",
-                overwrite_x=False,
-            ),
-            axes=-1,
+        These are the FFT bin and the weight of every plane, and the plane sampled
+        at every FFT bin (-1 if there is none). The image is centered: the
+        weights hold the phase equivalent to a ``fftshift`` of the image, along
+        with the normalization.
+        """
+        if getattr(self, "_z_tables_src", None) is not self.z_index:
+            N = self.shape[-1]
+            bins = (self.z_index - N // 2) % N
+            weights = np.exp(2j * np.pi * (bins * (N // 2) % N) / N)
+            weights *= self.inv_norm_factor / np.sqrt(N)
+            planes = np.full(N, -1)
+            planes[bins] = np.arange(len(bins))
+            self._z_tables = (
+                cp.asarray(bins, dtype=np.int64),
+                cp.asarray(weights, dtype=self.cpx_dtype),
+                cp.asarray(planes, dtype=np.int64),
+            )
+            self._z_tables_src = self.z_index
+        return self._z_tables
+
+    def _stacked_op(self, coil_img_d, planes_d, ksp_d, overwrite_img=True):
+        """Apply the normalized stacked NUFFT to a chunk of coil images."""
+        NZ, NS = len(self.z_index), len(self._samples2d)
+        *XY, N = self.shape
+        bins, weights, _ = self._get_z_tables()
+        ksp_z = cpfft.fft(coil_img_d, axis=-1, overwrite_x=overwrite_img)
+        _gather_planes_kernel(ksp_z, bins, weights, np.prod(XY), NZ, N, planes_d)
+        self.operator._op_calibless_device(planes_d, ksp_d.reshape(-1, NS))
+
+    def _stacked_adj_op(self, ksp_d, planes_d, coil_img_d):
+        """Apply the normalized adjoint stacked NUFFT to a chunk, in ``coil_img_d``."""
+        NZ, NS = len(self.z_index), len(self._samples2d)
+        *XY, N = self.shape
+        _, weights, planes = self._get_z_tables()
+        self.operator._adj_op_calibless_device(ksp_d.reshape(-1, NS), planes_d)
+        _scatter_planes_kernel(
+            planes_d, planes, weights, np.prod(XY), NZ, N, coil_img_d
         )
+        # norm="forward" does not scale the inverse transform.
+        img_d = cpfft.ifft(coil_img_d, axis=-1, norm="forward", overwrite_x=True)
+        if img_d.data.ptr != coil_img_d.data.ptr:
+            # In practice overwrite_x is in place, but it is not guaranteed.
+            cp.copyto(coil_img_d, img_d)
+
+    def _set_smaps(self, i, smaps_d):
+        """Send the smaps of the chunk ``i`` to the GPU, if they are not on it."""
+        if self.smaps is None:
+            raise RuntimeError("SENSE path called without smaps.")
+        if not self.smaps_cached:
+            for _, coils, pos in self._chunk_batches(i):
+                smaps_d[pos].set(self.smaps[coils])
+
+    def _apply_smaps(self, i, images, coil_img_d, image_d=None):
+        """Compute the coil images of the chunk ``i``.
+
+        ``image_d`` is the buffer used to send the images, if they are on host.
+        """
+        self._set_smaps(i, coil_img_d)
+        for b, coils, pos in self._chunk_batches(i):
+            image = images[b]
+            if image_d is not None:
+                image_d.set(image)
+                image = image_d
+            smaps = self.smaps[coils] if self.smaps_cached else coil_img_d[pos]
+            _coil_multiply_kernel(image, smaps, 1.0, coil_img_d[pos])
+
+    def _combine_coils(self, i, coil_img_d, smaps_d, img_d):
+        """Add the coil images of the chunk ``i`` to ``img_d``."""
+        vol = int(np.prod(self.shape))
+        for b, coils, pos in self._chunk_batches(i):
+            smaps = self.smaps[coils] if self.smaps_cached else smaps_d[pos]
+            _coil_combine_kernel(
+                coil_img_d[pos], smaps, b, len(smaps), vol, 1.0, img_d, size=vol
+            )
 
     @with_numpy_cupy
     def op(self, data, ksp=None):
@@ -581,8 +641,6 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         return self._safe_squeeze(ret)
 
     def _op_sense_host(self, data, ksp=None):
-        if self.smaps is None:
-            raise RuntimeError("SENSE path called without smaps.")
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
 
@@ -597,52 +655,15 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
                 return ret
 
         dataf = data.reshape((B, *XYZ))
+        image_d = cp.empty(XYZ, dtype=self.cpx_dtype)
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        data_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
+        ksp_batched = cp.empty((T, NZ * NS), dtype=self.cpx_dtype)
         for i in range(n_call):
-            idx_coils = self._bc_chunks[i] % C
-            idx_batch = self._bc_chunks[i] // C
-            # Send the n_trans coils to gpu
-            data_batched.set(dataf[idx_batch].reshape((T, *XYZ)))
-            # Apply Smaps
-            if not self.smaps_cached:
-                coil_img_d.set(self.smaps[idx_coils].reshape((T, *XYZ)))
-            else:
-                cp.copyto(coil_img_d, self.smaps[idx_coils])
-            coil_img_d *= data_batched
-            # FFT along Z axis (last)
-            coil_img_d = self._fftz(coil_img_d)
-            coil_img_d = coil_img_d.reshape((T, *XYZ))
-            tmp = coil_img_d[..., self.z_index]
-            tmp = cp.moveaxis(tmp, -1, 1)
-            tmp = tmp.reshape(T * NZ, *XYZ[:2])
-            # After reordering, apply 2D NUFFT
-            ksp_batched = self.operator._op_calibless_device(cp.ascontiguousarray(tmp))
-            ksp_batched *= self.inv_norm_factor
-            ksp_batched = ksp_batched.reshape(T, NZ, NS)
-            ksp_batched = ksp_batched.reshape(T, NZ * NS)
+            self._apply_smaps(i, dataf, coil_img_d, image_d)
+            self._stacked_op(coil_img_d, planes_d, ksp_batched)
             ksp[i * T : (i + 1) * T] = ksp_batched.get()
-        ksp = ksp.reshape((B, C, NZ * NS))
-        return ksp
-
-    def _fft_gather_op(self, coil_img, tmp_buf, ksp_buf):
-        """FFT along Z, gather the sampled z-planes, and apply the 2D NUFFT.
-
-        Shared compute-stream step of the SENSE and calibrationless async
-        forward pipelines: ``coil_img`` already holds the (optionally
-        SENSE-weighted) per-chunk image; ``tmp_buf``/``ksp_buf`` are the
-        pipeline's preallocated scratch/output buffers for this
-        double-buffer slot, reused every chunk instead of being
-        reallocated.
-        """
-        T, XYZ = self.n_trans, self.shape
-        NZ, NS = len(self.z_index), len(self._samples2d)
-        fft_out = self._fftz(coil_img).reshape((T, *XYZ))
-        tmp = cp.moveaxis(fft_out[..., self.z_index], -1, 1).reshape(T * NZ, *XYZ[:2])
-        cp.copyto(tmp_buf, tmp)
-        ksp_out = self.operator._op_calibless_device(tmp_buf, ksp_buf)
-        ksp_out *= self.inv_norm_factor
-        return ksp_out.reshape(T, NZ * NS)
+        return ksp.reshape((B, C, NZ * NS))
 
     def _op_sense_host_async(self, data, ksp):
         """Pipelined (double-buffered) forward SENSE op for host data.
@@ -665,32 +686,24 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             return None
 
         h2d_stream, d2h_stream = self.operator._get_async_streams()
-        data_batched_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
+        image_d = [cp.empty(XYZ, dtype=self.cpx_dtype) for _ in range(2)]
         coil_img_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
-        tmp_d = [cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype) for _ in range(2)]
-        ksp_buf_d = [cp.empty((T * NZ, NS), dtype=self.cpx_dtype) for _ in range(2)]
+        # Only the default stream uses it, one chunk after the other.
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
+        ksp_d = [cp.empty((T, NZ * NS), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
 
         def prefetch(i):
-            if self.smaps is None:
-                raise RuntimeError("SENSE path called without smaps.")
             b = i % 2
             if i >= 2:
                 h2d_stream.wait_event(compute_done[b])
-            idx_coils = self._bc_chunks[i] % C
-            idx_batch = self._bc_chunks[i] // C
             with h2d_stream:
-                data_batched_d[b].set(dataf[idx_batch].reshape((T, *XYZ)))
-                if not self.smaps_cached:
-                    coil_img_d[b].set(self.smaps[idx_coils].reshape((T, *XYZ)))
-                else:
-                    cp.copyto(coil_img_d[b], self.smaps[idx_coils])
-                # Multiply here (on h2d_stream) rather than at the top of
-                # the compute loop below: it then overlaps with the
-                # *previous* iteration's compute on the default stream
-                # instead of adding to this iteration's critical path.
-                coil_img_d[b] *= data_batched_d[b]
+                # The smaps are applied on h2d_stream rather than in the compute
+                # loop below: it then overlaps with the *previous* iteration's
+                # compute on the default stream instead of adding to this
+                # iteration's critical path.
+                self._apply_smaps(i, dataf, coil_img_d[b], image_d[b])
             h2d_done[b].record(h2d_stream)
 
         prefetch(0)
@@ -699,58 +712,37 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
-            ksp_out = self._fft_gather_op(coil_img_d[b], tmp_d[b], ksp_buf_d[b])
+            self._stacked_op(coil_img_d[b], planes_d, ksp_d[b])
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
-            ksp_out.get(out=ksp[i * T : (i + 1) * T], stream=d2h_stream, blocking=False)
+            ksp_d[b].get(
+                out=ksp[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
+            )
         d2h_stream.synchronize()
         return ksp.reshape((B, C, NZ * NS))
 
     def _op_sense_device(self, data, ksp):
-        if self.smaps is None:
-            raise RuntimeError("SENSE path called without smaps.")
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
-        data = cp.asarray(data)
-        dataf = data.reshape((B, *XYZ))
+        dataf = cp.asarray(data).reshape((B, *XYZ))
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
 
         if ksp is None:
             ksp = cp.empty((B, C, NZ, NS), dtype=self.cpx_dtype)
 
         ksp = ksp.reshape((B * C, NZ * NS))
         for i in range((B * C) // T):
-            idx_coils = self._bc_chunks[i] % C
-            idx_batch = self._bc_chunks[i] // C
-
-            data_batched = dataf[idx_batch].reshape((T, *XYZ))
-            # Apply Smaps
-            if not self.smaps_cached:
-                coil_img_d.set(self.smaps[idx_coils].reshape((T, *XYZ)))
-            else:
-                cp.copyto(coil_img_d, self.smaps[idx_coils])
-            coil_img_d *= data_batched
-            # FFT along Z axis (last)
-            coil_img_d = self._fftz(coil_img_d)
-            coil_img_d = coil_img_d.reshape((T, *XYZ))
-            tmp = coil_img_d[..., self.z_index]
-            tmp = cp.moveaxis(tmp, -1, 1)
-            tmp = tmp.reshape(T * NZ, *XYZ[:2])
-            # After reordering, apply 2D NUFFT
-            ksp_batched = self.operator._op_calibless_device(cp.ascontiguousarray(tmp))
-            ksp_batched *= self.inv_norm_factor
-            ksp_batched = ksp_batched.reshape(T, NZ, NS)
-            ksp_batched = ksp_batched.reshape(T, NZ * NS)
-            ksp[i * T : (i + 1) * T] = ksp_batched
-        ksp = ksp.reshape((B, C, NZ * NS))
-        return ksp
+            self._apply_smaps(i, dataf, coil_img_d)
+            self._stacked_op(coil_img_d, planes_d, ksp[i * T : (i + 1) * T])
+        return ksp.reshape((B, C, NZ * NS))
 
     def _op_calibless_host(self, data, ksp=None):
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
 
         if ksp is None:
-            ksp = np.zeros((B, C, NZ, NS), dtype=self.cpx_dtype)
+            ksp = np.empty((B, C, NZ, NS), dtype=self.cpx_dtype)
         ksp = ksp.reshape((B * C, NZ * NS))
         n_call = (B * C) // T
 
@@ -759,25 +751,15 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             if ret is not None:
                 return ret
 
-        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
         dataf = data.reshape(B * C, *XYZ)
-
+        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
+        ksp_batched = cp.empty((T, NZ * NS), dtype=self.cpx_dtype)
         for i in range(n_call):
             coil_img_d.set(dataf[i * T : (i + 1) * T])
-            coil_img_d = self._fftz(coil_img_d)
-            coil_img_d = coil_img_d.reshape((T, *XYZ))
-            tmp = coil_img_d[..., self.z_index]
-            tmp = cp.moveaxis(tmp, -1, 1)
-            tmp = tmp.reshape(T * NZ, *XYZ[:2])
-            # After reordering, apply 2D NUFFT
-            ksp_batched = self.operator._op_calibless_device(cp.ascontiguousarray(tmp))
-            ksp_batched *= self.inv_norm_factor
-            ksp_batched = ksp_batched.reshape(T, NZ, NS)
-            ksp_batched = ksp_batched.reshape(T, NZ * NS)
+            self._stacked_op(coil_img_d, planes_d, ksp_batched)
             ksp[i * T : (i + 1) * T] = ksp_batched.get()
-
-        ksp = ksp.reshape((B, C, NZ * NS))
-        return ksp
+        return ksp.reshape((B, C, NZ * NS))
 
     def _op_calibless_host_async(self, data, ksp):
         """Pipelined (double-buffered) forward calibrationless op for host data.
@@ -796,8 +778,8 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
 
         h2d_stream, d2h_stream = self.operator._get_async_streams()
         coil_img_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
-        tmp_d = [cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype) for _ in range(2)]
-        ksp_buf_d = [cp.empty((T * NZ, NS), dtype=self.cpx_dtype) for _ in range(2)]
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
+        ksp_d = [cp.empty((T, NZ * NS), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
 
@@ -814,40 +796,30 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
-            ksp_out = self._fft_gather_op(coil_img_d[b], tmp_d[b], ksp_buf_d[b])
+            self._stacked_op(coil_img_d[b], planes_d, ksp_d[b])
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
-            ksp_out.get(out=ksp[i * T : (i + 1) * T], stream=d2h_stream, blocking=False)
+            ksp_d[b].get(
+                out=ksp[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
+            )
         d2h_stream.synchronize()
         return ksp.reshape((B, C, NZ * NS))
 
     def _op_calibless_device(self, data, ksp=None):
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
-        data = cp.asarray(data)
+        dataf = cp.asarray(data).reshape(B * C, *XYZ)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
 
         if ksp is None:
-            ksp = cp.zeros((B, C, NZ, NS), dtype=self.cpx_dtype)
+            ksp = cp.empty((B, C, NZ, NS), dtype=self.cpx_dtype)
         ksp = ksp.reshape((B * C, NZ * NS))
 
-        dataf = data.reshape(B * C, *XYZ)
-
         for i in range((B * C) // T):
-            coil_img_d = dataf[i * T : (i + 1) * T]
-            coil_img_d = self._fftz(coil_img_d)
-            coil_img_d = coil_img_d.reshape((T, *XYZ))
-            tmp = coil_img_d[..., self.z_index]
-            tmp = cp.moveaxis(tmp, -1, 1)
-            tmp = tmp.reshape(T * NZ, *XYZ[:2])
-            # After reordering, apply 2D NUFFT
-            ksp_batched = self.operator._op_calibless_device(cp.ascontiguousarray(tmp))
-            ksp_batched *= self.inv_norm_factor
-            ksp_batched = ksp_batched.reshape(T, NZ, NS)
-            ksp_batched = ksp_batched.reshape(T, NZ * NS)
-            ksp[i * T : (i + 1) * T] = ksp_batched
-
-        ksp = ksp.reshape((B, C, NZ * NS))
-        return ksp
+            chunk = slice(i * T, (i + 1) * T)
+            # The data belongs to the user.
+            self._stacked_op(dataf[chunk], planes_d, ksp[chunk], overwrite_img=False)
+        return ksp.reshape((B, C, NZ * NS))
 
     @with_numpy_cupy
     def adj_op(self, coeffs, img=None):
@@ -871,8 +843,6 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         return self._safe_squeeze(ret)
 
     def _adj_op_sense_host(self, coeffs, img_d=None):
-        if self.smaps is None:
-            raise RuntimeError("SENSE path called without smaps.")
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
 
@@ -888,49 +858,18 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         coeffs_f = coeffs.reshape(B * C, NZ * NS)
         # Allocate Memory
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        ksp_batched = cp.empty((T, NS * NZ), dtype=self.cpx_dtype)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
+        ksp_batched = cp.empty((T, NZ * NS), dtype=self.cpx_dtype)
+        smaps_d = None
+        if not self.smaps_cached:
+            smaps_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
 
         for i in range(n_call):
-            idx_coils = self._bc_chunks[i] % C
-            idx_batch = self._bc_chunks[i] // C
-            if not self.smaps_cached:
-                smaps_batched.set(self.smaps[idx_coils])
-            else:
-                smaps_batched = self.smaps[idx_coils]
+            self._set_smaps(i, smaps_d)
             ksp_batched.set(coeffs_f[i * T : (i + 1) * T])
-
-            tmp_adj = self.operator._adj_op_calibless_device(ksp_batched)
-            tmp_adj *= self.inv_norm_factor
-            tmp_adj = tmp_adj.reshape((T, NZ, *XYZ[:2]))
-            tmp_adj = cp.moveaxis(tmp_adj, 1, -1)
-            coil_img_d[:] = 0j
-            coil_img_d[..., self.z_index] = tmp_adj
-            coil_img_d = self._ifftz(coil_img_d)
-
-            for t, b in enumerate(idx_batch):
-                img_d[b, :] += coil_img_d[t] * smaps_batched[t].conj()
-        img = img_d.get()
-        img = img.reshape((B, 1, *XYZ))
-        return img
-
-    def _adj_gather_ifftz(self, ksp_in, tmp_buf, coil_img):
-        """Apply the 2D adjoint NUFFT, scatter z-planes, and IFFT along Z.
-
-        Shared compute-stream step of the SENSE and calibrationless async
-        adjoint pipelines. ``tmp_buf`` is the pipeline's preallocated
-        scratch buffer for the raw adjoint-NUFFT output (reused every
-        chunk instead of being reallocated); ``coil_img`` is
-        zero-filled, scattered into and IFFT'd in place, then returned.
-        """
-        T, XYZ = self.n_trans, self.shape
-        NZ = len(self.z_index)
-        tmp_adj = self.operator._adj_op_calibless_device(ksp_in, tmp_buf)
-        tmp_adj *= self.inv_norm_factor
-        tmp_adj = cp.moveaxis(tmp_adj.reshape((T, NZ, *XYZ[:2])), 1, -1)
-        coil_img[:] = 0j
-        coil_img[..., self.z_index] = tmp_adj
-        return self._ifftz(coil_img)
+            self._stacked_adj_op(ksp_batched, planes_d, coil_img_d)
+            self._combine_coils(i, coil_img_d, smaps_d, img_d)
+        return img_d.get().reshape((B, 1, *XYZ))
 
     def _adj_op_sense_host_async(self, coeffs, img_d):
         """Pipelined (double-buffered) adjoint SENSE op for host data.
@@ -951,26 +890,23 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             return None
 
         h2d_stream, _ = self.operator._get_async_streams()
-        ksp_batched_d = [cp.empty((T, NZ * NS), dtype=self.cpx_dtype) for _ in range(2)]
-        smaps_batched_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
-        coil_img_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
-        tmp_d = [cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype) for _ in range(2)]
+        ksp_d = [cp.empty((T, NZ * NS), dtype=self.cpx_dtype) for _ in range(2)]
+        smaps_d = [None, None]
+        if not self.smaps_cached:
+            smaps_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
+        # Only the default stream uses them, one chunk after the other.
+        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
 
         def prefetch(i):
-            if self.smaps is None:
-                raise RuntimeError("SENSE path called without smaps.")
             b = i % 2
             if i >= 2:
                 h2d_stream.wait_event(compute_done[b])
-            idx_coils = self._bc_chunks[i] % C
             with h2d_stream:
-                ksp_batched_d[b].set(coeffs_reg[i * T : (i + 1) * T])
-                if not self.smaps_cached:
-                    smaps_batched_d[b].set(self.smaps[idx_coils])
-                else:
-                    cp.copyto(smaps_batched_d[b], self.smaps[idx_coils])
+                ksp_d[b].set(coeffs_reg[i * T : (i + 1) * T])
+                self._set_smaps(i, smaps_d[b])
             h2d_done[b].record(h2d_stream)
 
         prefetch(0)
@@ -979,57 +915,37 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
-            idx_batch = self._bc_chunks[i] // C
-            coil_img_d[b] = self._adj_gather_ifftz(
-                ksp_batched_d[b], tmp_d[b], coil_img_d[b]
-            )
-            for t, bb in enumerate(idx_batch):
-                img_d[bb, :] += coil_img_d[b][t] * smaps_batched_d[b][t].conj()
+            self._stacked_adj_op(ksp_d[b], planes_d, coil_img_d)
+            self._combine_coils(i, coil_img_d, smaps_d[b], img_d)
             compute_done[b].record()
-        img = img_d.get()
-        img = img.reshape((B, 1, *XYZ))
-        return img
+        return img_d.get().reshape((B, 1, *XYZ))
 
     def _adj_op_sense_device(self, coeffs, img):
-        if self.smaps is None:
-            raise RuntimeError("SENSE path called without smaps.")
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
-        coeffs = cp.asarray(coeffs)
-        coeffs_f = coeffs.reshape(B * C, NZ * NS)
+        coeffs_f = cp.asarray(coeffs).reshape(B * C, NZ * NS)
         # Allocate Memory
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
         if img is None:
-            img = cp.zeros((B, *XYZ), dtype=self.cpx_dtype)
-        smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+            img = cp.empty((B, *XYZ), dtype=self.cpx_dtype)
+        img.fill(0)
+        smaps_d = None
+        if not self.smaps_cached:
+            smaps_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
 
         for i in range((B * C) // T):
-            idx_coils = self._bc_chunks[i] % C
-            idx_batch = self._bc_chunks[i] // C
-            if not self.smaps_cached:
-                smaps_batched.set(self.smaps[idx_coils])
-            else:
-                smaps_batched = self.smaps[idx_coils]
-            ksp_batched = coeffs_f[i * T : (i + 1) * T]
-
-            tmp_adj = self.operator._adj_op_calibless_device(ksp_batched)
-            tmp_adj *= self.inv_norm_factor
-            tmp_adj = tmp_adj.reshape((T, NZ, *XYZ[:2]))
-            tmp_adj = cp.moveaxis(tmp_adj, 1, -1)
-            coil_img_d[:] = 0j
-            coil_img_d[..., self.z_index] = tmp_adj
-            coil_img_d = self._ifftz(coil_img_d)
-
-            for t, b in enumerate(idx_batch):
-                img[b, :] += coil_img_d[t] * smaps_batched[t].conj()
-        img = img.reshape((B, 1, *XYZ))
-        return img
+            self._set_smaps(i, smaps_d)
+            self._stacked_adj_op(coeffs_f[i * T : (i + 1) * T], planes_d, coil_img_d)
+            self._combine_coils(i, coil_img_d, smaps_d, img)
+        return img.reshape((B, 1, *XYZ))
 
     def _adj_op_calibless_host(self, coeffs, img=None):
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
         if img is None:
-            img = np.zeros((B * C, *XYZ), dtype=self.cpx_dtype)
+            img = np.empty((B * C, *XYZ), dtype=self.cpx_dtype)
+        img = img.reshape(B * C, *XYZ)
         n_call = (B * C) // T
 
         if self.async_transfer and n_call > 1:
@@ -1037,24 +953,16 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             if ret is not None:
                 return ret
 
-        coeffs_f = coeffs.reshape(B * C * NZ, NS)
+        coeffs_f = coeffs.reshape(B * C, NZ * NS)
         # Allocate Memory
         ksp_batched = cp.empty((T, NZ * NS), dtype=self.cpx_dtype)
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        TZ = T * NZ
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
         for i in range(n_call):
-            ksp_batched = ksp_batched.reshape(TZ, NS)
-            ksp_batched.set(coeffs_f[i * TZ : (i + 1) * TZ])
-            tmp_adj = self.operator._adj_op_calibless_device(ksp_batched)
-            tmp_adj *= self.inv_norm_factor
-            tmp_adj = tmp_adj.reshape((T, NZ, *XYZ[:2]))
-            tmp_adj = cp.moveaxis(tmp_adj, 1, -1)
-            coil_img_d[:] = 0j
-            coil_img_d[..., self.z_index] = tmp_adj
-            coil_img_d = self._ifftz(coil_img_d)
-            img[i * T : (i + 1) * T, ...] = coil_img_d.get()
-        img = img.reshape(B, C, *XYZ)
-        return img
+            ksp_batched.set(coeffs_f[i * T : (i + 1) * T])
+            self._stacked_adj_op(ksp_batched, planes_d, coil_img_d)
+            img[i * T : (i + 1) * T] = coil_img_d.get()
+        return img.reshape(B, C, *XYZ)
 
     def _adj_op_calibless_host_async(self, coeffs, img):
         """Pipelined (double-buffered) adjoint calibrationless op for host data.
@@ -1064,18 +972,17 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
         n_call = (B * C) // T
-        TZ = T * NZ
 
-        coeffs_ = self.operator._register_contiguous(coeffs, shape=(B * C * NZ, NS))
+        coeffs_ = self.operator._register_contiguous(coeffs, shape=(B * C, NZ * NS))
         if coeffs_ is None:
             return None
         if not self.operator._host_register(img):
             return None
 
         h2d_stream, d2h_stream = self.operator._get_async_streams()
-        ksp_batched_d = [cp.empty((TZ, NS), dtype=self.cpx_dtype) for _ in range(2)]
+        ksp_d = [cp.empty((T, NZ * NS), dtype=self.cpx_dtype) for _ in range(2)]
         coil_img_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
-        tmp_d = [cp.empty((TZ, *XYZ[:2]), dtype=self.cpx_dtype) for _ in range(2)]
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
 
@@ -1083,7 +990,7 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             b = i % 2
             if i >= 2:
                 h2d_stream.wait_event(compute_done[b])
-            ksp_batched_d[b].set(coeffs_[i * TZ : (i + 1) * TZ], stream=h2d_stream)
+            ksp_d[b].set(coeffs_[i * T : (i + 1) * T], stream=h2d_stream)
             h2d_done[b].record(h2d_stream)
 
         prefetch(0)
@@ -1092,9 +999,7 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
-            coil_img_d[b] = self._adj_gather_ifftz(
-                ksp_batched_d[b], tmp_d[b], coil_img_d[b]
-            )
+            self._stacked_adj_op(ksp_d[b], planes_d, coil_img_d[b])
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
             coil_img_d[b].get(
@@ -1106,26 +1011,16 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
     def _adj_op_calibless_device(self, coeffs, img):
         B, C, T, XYZ = self.n_batchs, self.n_coils, self.n_trans, self.shape
         NS, NZ = len(self._samples2d), len(self.z_index)
-        coeffs = cp.asarray(coeffs)
-        coeffs_f = coeffs.reshape(B * C * NZ, NS)
+        coeffs_f = cp.asarray(coeffs).reshape(B * C, NZ * NS)
         # Allocate Memory
         if img is None:
-            img = cp.zeros((B * C, *XYZ), dtype=self.cpx_dtype)
-        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        TZ = T * NZ
-        for i in range((B * C * NZ) // TZ):
-            ksp_batched = coeffs_f[i * TZ : (i + 1) * TZ]
-            ksp_batched = ksp_batched.reshape(TZ, NS)
-            tmp_adj = self.operator._adj_op_calibless_device(ksp_batched)
-            tmp_adj *= self.inv_norm_factor
-            tmp_adj = tmp_adj.reshape((T, NZ, *XYZ[:2]))
-            tmp_adj = cp.moveaxis(tmp_adj, 1, -1)
-            coil_img_d[:] = 0j
-            coil_img_d[..., self.z_index] = tmp_adj
-            coil_img_d = self._ifftz(coil_img_d)
-            img[i * T : (i + 1) * T, ...] = coil_img_d
-        img = img.reshape(B, C, *XYZ)
-        return img
+            img = cp.empty((B * C, *XYZ), dtype=self.cpx_dtype)
+        img = img.reshape(B * C, *XYZ)
+        planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
+        for i in range((B * C) // T):
+            chunk = slice(i * T, (i + 1) * T)
+            self._stacked_adj_op(coeffs_f[chunk], planes_d, img[chunk])
+        return img.reshape(B, C, *XYZ)
 
     def get_lipschitz_cst(self, max_iter=10, **kwargs):
         """Return the Lipschitz constant of the operator.

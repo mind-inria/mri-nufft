@@ -272,3 +272,36 @@ def test_stacked_smaps_cached(smaps_interface):
     npt.assert_allclose(
         cached.adj_op(kspace), host.adj_op(kspace), rtol=1e-5, atol=1e-6
     )
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("n_trans", [1, 2, 3])
+@mark.parametrize("sense", [False, True], ids=["calibless", "sense"])
+@mark.parametrize(
+    "dim_z, z_index",
+    [(14, None), (13, None), (13, [9, 0, 4])],
+    ids=["even", "odd", "odd-masked"],
+)
+@parametrize_array_interface("numpy", "cupy")
+def test_stacked_gpu_matches_cpu(array_interface, dim_z, z_index, sense, n_trans):
+    """The GPU operator matches the generic one, also if chunks span two batches."""
+    samples, shape = CasesTrajectories().case_random2D()
+    shape3d = (*shape, dim_z)
+    kwargs = dict(
+        shape=shape3d,
+        z_index=z_index,
+        n_batchs=3,
+        n_coils=2,
+        smaps=random_smaps(2, shape3d) if sense else None,
+    )
+    ref = MRIStackedNUFFT(samples, backend="cufinufft", **kwargs)
+    stacked = MRIStackedNUFFTGPU(samples, n_trans=n_trans, **kwargs)
+    for func, data in (("op", image_from_op(ref)), ("adj_op", kspace_from_op(ref))):
+        result = getattr(stacked, func)(to_interface(data, array_interface))
+        # The generic operator has no coil axis in its SENSE adjoint.
+        npt.assert_allclose(
+            from_interface(result, array_interface),
+            getattr(ref, func)(data).reshape(result.shape),
+            rtol=1e-3,
+            atol=1e-4,
+        )

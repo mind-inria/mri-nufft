@@ -56,6 +56,32 @@ if CUPY_AVAILABLE:
         "coil_combine_kernel",
     )
 
+    # Between the (n_t, n_xy, n) FFT along the last axis and the (n_t * n_k, n_xy)
+    # planes sampled in it.
+    _gather_planes_kernel = cp.ElementwiseKernel(
+        "raw T data, raw int64 bins, raw T weights, int64 n_xy, int64 n_k, int64 n",
+        "T planes",
+        """
+        ptrdiff_t xy = i % n_xy;
+        ptrdiff_t k = (i / n_xy) % n_k;
+        ptrdiff_t t = (i / n_xy) / n_k;
+        planes = data[(t * n_xy + xy) * n + bins[k]] * weights[k];
+        """,
+        "gather_planes_kernel",
+    )
+
+    _scatter_planes_kernel = cp.ElementwiseKernel(
+        "raw T planes, raw int64 index, raw T weights, int64 n_xy, int64 n_k, int64 n",
+        "T data",
+        """
+        ptrdiff_t k = index[i % n];
+        ptrdiff_t xy = (i / n) % n_xy;
+        ptrdiff_t t = (i / n) / n_xy;
+        data = k < 0 ? T(0) : planes[(t * n_k + k) * n_xy + xy] * conj(weights[k]);
+        """,
+        "scatter_planes_kernel",
+    )
+
 
 # Load CSS4 colors
 # List of CSS colors, as int, encoding #AARRGGBB
