@@ -693,6 +693,7 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         ksp_d = [cp.empty((T, NZ * NS), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
 
         def prefetch(i):
             b = i % 2
@@ -712,12 +713,15 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._stacked_op(coil_img_d[b], planes_d, ksp_d[b])
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
             ksp_d[b].get(
                 out=ksp[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return ksp.reshape((B, C, NZ * NS))
 
@@ -782,6 +786,7 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         ksp_d = [cp.empty((T, NZ * NS), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
 
         def prefetch(i):
             b = i % 2
@@ -796,12 +801,15 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._stacked_op(coil_img_d[b], planes_d, ksp_d[b])
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
             ksp_d[b].get(
                 out=ksp[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return ksp.reshape((B, C, NZ * NS))
 
@@ -985,6 +993,7 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
         planes_d = cp.empty((T * NZ, *XYZ[:2]), dtype=self.cpx_dtype)
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
 
         def prefetch(i):
             b = i % 2
@@ -999,12 +1008,15 @@ class MRIStackedNUFFTGPU(MRIStackedNUFFT):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._stacked_adj_op(ksp_d[b], planes_d, coil_img_d[b])
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
             coil_img_d[b].get(
                 out=img[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return img.reshape(B, C, *XYZ)
 

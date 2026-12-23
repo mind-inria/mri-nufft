@@ -3,6 +3,8 @@
 Only finufft, cufinufft and gpunufft support batch computations.
 """
 
+import time
+
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -322,6 +324,44 @@ def test_async_transfer_matches_sync(config):
     )
     npt.assert_equal(image, image_ref)
     npt.assert_equal(kspace, kspace_ref)
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("sense", [False, True], ids=["calibless", "sense"])
+@mark.parametrize("stacked", [False, True], ids=["cufinufft", "stacked-cufinufft"])
+@mark.parametrize("func", ["op", "adj_op"])
+def test_async_transfer_slow_output(monkeypatch, func, stacked, sense):
+    """The buffers of the outputs are not reused before they are copied to the host."""
+    import cupy as cp
+    from mrinufft.operators.interfaces.cufinufft import MRICufiNUFFT
+
+    class SlowStream(cp.cuda.Stream):
+        """Delay the copies, that wait for the end of the computation."""
+
+        def wait_event(self, event):
+            super().wait_event(event)
+            self.launch_host_func(lambda _: time.sleep(0.05), None)
+
+    monkeypatch.setattr(
+        MRICufiNUFFT,
+        "_get_async_streams",
+        lambda self: [cls(non_blocking=True) for cls in (cp.cuda.Stream, SlowStream)],
+    )
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    if stacked:
+        shape = (*shape, 4)
+    operator = get_operator("stacked-cufinufft" if stacked else "cufinufft")(
+        samples.astype(np.float32),
+        shape,
+        n_coils=5,
+        smaps=random_smaps(5, shape) if sense else None,
+        async_transfer=True,
+        **({"z_index": None} if stacked else {}),
+    )
+    data = image_from_op(operator) if func == "op" else kspace_from_op(operator)
+    result = getattr(operator, func)(data)
+    operator.async_transfer = False
+    npt.assert_allclose(result, getattr(operator, func)(data), rtol=1e-6, atol=1e-6)
 
 
 @mark.backend("cufinufft")

@@ -629,6 +629,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ksp_batched_d = [cp.empty((T, K), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
         inv_norm = 1.0 / self.norm_factor
 
         def prefetch(i):
@@ -651,12 +652,15 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._op(coil_img_d[b], ksp_batched_d[b])
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
             ksp_batched_d[b].get(
                 out=ksp_flat[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return ksp_flat.reshape((B, C, K))
 
@@ -722,6 +726,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ksp_d = [cp.empty((T, K), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
         inv_norm = 1.0 / self.norm_factor
 
         def prefetch(i):
@@ -741,6 +746,8 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._op(coil_img_d[b], ksp_d[b])
             # Scale on-device (cheap, GPU-parallel) rather than the
             # returned host array afterward (single-threaded, and much
@@ -751,6 +758,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             ksp_d[b].get(
                 out=ksp_flat[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return ksp_flat.reshape((B, C, K))
 
@@ -1017,6 +1025,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         img_batched_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
         inv_norm = 1.0 / self.norm_factor
 
         def prefetch(i):
@@ -1039,6 +1048,8 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._adj_op(ksp_batched_d[b], img_batched_d[b])
             # Scale on-device (cheap, GPU-parallel) rather than the
             # returned host array afterward (single-threaded, and much
@@ -1049,6 +1060,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             img_batched_d[b].get(
                 out=img[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return img.reshape((B, C, *XYZ))
 
