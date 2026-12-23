@@ -116,7 +116,8 @@ def compute_toeplitz_kernel(
     if backup_density is not None:
         nufft.density = backup_density
         nufft._density_method = backup_density_method
-    scale = 1 / nufft.norm_factor
+    # A numpy scalar would promote the kernel to double precision.
+    scale = 1 / float(nufft.norm_factor)
 
     # T = A^H W A is Hermitian for real weights, so its circulant spectrum (the
     # frequency-domain kernel) is real. `kernel` only holds the non-redundant

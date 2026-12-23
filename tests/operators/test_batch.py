@@ -269,6 +269,8 @@ def test_interface_gram(operator, array_interface, image_data):
     AHA_img = operator.adj_op(operator.op(image_data_))
     G_img = operator.gram_op(image_data_)
     assert G_img.shape == AHA_img.shape
+    if not operator.backend.startswith("torchkbnufft"):
+        assert operator._toeplitz_kernel.dtype == operator.dtype
 
     AHA_img = from_interface(AHA_img, array_interface)
     G_img = from_interface(G_img, array_interface)
