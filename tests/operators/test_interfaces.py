@@ -323,7 +323,7 @@ def test_cufinufft_grad_plan_options():
     """The trajectory gradient plan shares the options of the other plans."""
     kspace_locs, shape = CasesTrajectories().case_random2D()
     operator = get_operator("cufinufft")(
-        kspace_locs, shape, eps=1e-4, upsampfac=1.25, gpu_method=(3, 1)
+        kspace_locs, shape, eps=1e-4, upsampfac=1.25, gpu_method=(3, 1), isign=None
     )
     operator._make_plan_grad()
     opts = operator.raw_op.grad_plan._opts

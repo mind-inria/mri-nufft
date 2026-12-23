@@ -1296,8 +1296,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             self.n_trans,
             self.raw_op.eps,
             dtype=DTYPE_R2C[str(self.samples.dtype)],
-            isign=1,
-            **{**self.raw_op.plan_kwargs, **kwargs},
+            **{**self.raw_op.plan_kwargs, **kwargs, "isign": 1},
         )
         self.raw_op._set_pts("grad", self._samples)
 
