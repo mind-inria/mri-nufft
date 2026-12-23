@@ -3,7 +3,7 @@
 import weakref
 from contextlib import contextmanager
 from functools import cached_property
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 from numpy.typing import NDArray
@@ -63,6 +63,17 @@ def _is_page_locked(ptr: int, nbytes: int) -> bool:
     )
 
 
+def _plan_opts(
+    typ: int, gpu_method: int | tuple[int, int] = 0, **kwargs
+) -> dict[str, Any]:
+    """Select the cufinufft options of the plan of type ``typ``."""
+    if gpu_method == 3:  # Only exists for spreading.
+        gpu_method = (3, 0)
+    if not isinstance(gpu_method, int):
+        gpu_method = gpu_method[typ - 1]
+    return {"gpu_method": gpu_method, **kwargs}
+
+
 class RawCufinufftPlan:
     """Light wrapper around the guru interface of finufft."""
 
@@ -109,7 +120,7 @@ class RawCufinufftPlan:
             self.n_trans,
             self.eps,
             dtype=DTYPE_R2C[str(self._dtype)],
-            **kwargs,
+            **_plan_opts(typ, **kwargs),
         )
         self.plans[typ]._nk = 0  # no type3 points.
 
@@ -199,6 +210,10 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         non-blocking CUDA streams. This overlaps H2D/D2H copies with
         cufinufft compute across batches, at the cost of extra pinned
         host buffers and device buffers (roughly 2x the per-batch memory).
+    gpu_method: int or tuple[int, int], default 0
+        Spreading and interpolation method of cufinufft, for both types of
+        transforms or as a ``(type 1, type 2)`` pair. ``0`` lets cufinufft choose.
+        ``3`` (output driven) only exists for type 1, type 2 then uses ``0``.
     kwargs :
         Extra kwargs for the raw cufinufft operator
 
@@ -209,6 +224,11 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
     by the n_trans parameter. The data provided should be of shape, (n_batch,
     n_coils, img_shape) for op (type2) and (n_batch, n_coils, n_samples) for
     adjoint (type1). and in contiguous memory order.
+
+    Most of the time is spent in cufinufft, and depends on its options:
+    ``gpu_method=(3, 2)`` is usually faster than the default for 3D data, notably
+    for the adjoint. If a relative error of 1e-4 is acceptable, combine it with
+    ``eps=1e-4, upsampfac=1.25``, which also reduces the memory used.
 
     For now only single precision (float32 and complex64) is supported
 
@@ -1299,7 +1319,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             self.raw_op.eps,
             dtype=DTYPE_R2C[str(self.samples.dtype)],
             isign=1,
-            **kwargs,
+            **_plan_opts(2, **{**self.raw_op.plan_kwargs, **kwargs}),
         )
         self.raw_op._set_pts("grad", self._samples)
 
