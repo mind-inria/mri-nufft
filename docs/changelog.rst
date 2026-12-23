@@ -19,7 +19,7 @@ New features
   trajectory, as ``finufft`` does (:gh:`447`).
 - ``MRISubspace`` and ``MRIFourierCorrected`` have a Toeplitz Gram operator,
   ``gram_op``, on CPU and GPU. With off-resonance, it approximates the exact Gram
-  operator up to the ``tol`` of ``compute_toeplitz_kernel``.
+  operator up to the ``tol`` of ``compute_toeplitz_kernel`` (:gh:`456`).
 
 Improvements
 ^^^^^^^^^^^^
@@ -85,8 +85,8 @@ Fixes
 - The Toeplitz kernel of single precision ``cufinufft`` operators is no longer
   computed and stored in double precision (:gh:`454`).
 - ``gram_op`` computes the Toeplitz kernel again if the samples or the density of
-  the operator changed, instead of using the previous one.
-- ``gram_op`` of ``MRIFourierCorrected`` ignored the off-resonance.
+  the operator changed, instead of using the previous one (:gh:`456`).
+- ``gram_op`` of ``MRIFourierCorrected`` ignored the off-resonance (:gh:`456`).
 
 1.7.0 (2026-12-03)
 ------------------
