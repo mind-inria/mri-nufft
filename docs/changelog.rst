@@ -33,6 +33,9 @@ Improvements
   ``stacked`` backend also needs less memory (:gh:`466`).
 - The gradient with respect to the trajectory needs less memory: it does not store the
   position of every voxel anymore (:gh:`467`).
+- :func:`~mrinufft.extras.espirit` and :func:`~mrinufft.extras.pisco` reconstruct
+  the calibration region on a grid of twice its width instead of the full image,
+  which is faster and needs less memory (:gh:`461`).
 
 Fixes
 ^^^^^
