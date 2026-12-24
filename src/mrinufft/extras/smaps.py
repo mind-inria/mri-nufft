@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -390,6 +391,59 @@ def low_frequency(
     return Smaps
 
 
+def _center_pinv(
+    samples: NDArray,
+    shape: tuple[int, ...],
+    kspace_data: NDArray,
+    backend: str,
+    width: NDArray,
+    max_iter: int,
+) -> NDArray:
+    """Reconstruct the center of the k-space on the smallest grid holding it.
+
+    Parameters
+    ----------
+    samples : NDArray
+        The samples in [-0.5, 0.5[, at most ``width / shape / 2`` away from the center.
+    shape : tuple of int
+        The shape of the full image.
+    kspace_data : NDArray
+        The k-space data of the samples, shape ``(n_coils, n_samples)``.
+    backend : str
+        The backend used for the NUFFT operator.
+    width : NDArray
+        Width of the center of the k-space along each dimension, in grid points.
+    max_iter : int
+        The max iterations for the internal `pinv` computation.
+
+    Returns
+    -------
+    NDArray
+        The images on the same field of view as `shape`, with ``min(shape, width)``
+        voxels.
+    """
+    # defer import to later to prevent circular import
+    from mrinufft import get_operator
+
+    grid = np.minimum(shape, width)
+    xp = get_array_module(samples)
+    samples = samples * xp.asarray(shape / grid, dtype=samples.dtype)
+
+    n_coils = kspace_data.shape[-2]
+    operator_class = get_operator(backend)
+    kwargs = {}
+    # A single transform is too small for the threads of the CPU backends.
+    if "n_trans" in inspect.signature(operator_class).parameters:
+        kwargs["n_trans"] = n_coils
+    return operator_class(
+        samples,
+        tuple(int(g) for g in grid),
+        n_coils=n_coils,
+        squeeze_dims=True,
+        **kwargs,
+    ).pinv_solver(kspace_data, max_iter=max_iter)
+
+
 def _nufft_calibration_kspace(
     traj: NDArray,
     shape: tuple[int, ...],
@@ -425,12 +479,9 @@ def _nufft_calibration_kspace(
     Returns
     -------
     NDArray
-        The calibration region, on a Cartesian k-space grid, shape
-        ``(n_coils, *shape)``.
+        The center of the Cartesian k-space, containing the calibration region:
+        twice its width, or `shape` if it is smaller.
     """
-    # defer import to later to prevent circular import
-    from mrinufft import get_operator
-
     k_space, samples, dc = _extract_kspace_center(
         kspace_data=kspace_data,
         kspace_loc=traj,
@@ -444,12 +495,10 @@ def _nufft_calibration_kspace(
         traj.shape[0],
         calib_width,
     )
-    central_kspace_img = get_operator(backend)(
-        samples,
-        shape,
-        n_coils=k_space.shape[-2],
-        squeeze_dims=True,
-    ).pinv_solver(k_space, max_iter=max_iter)
+    # The threshold keeps the samples up to `calib_width` away from the center.
+    central_kspace_img = _center_pinv(
+        samples, shape, k_space, backend, 2 * np.asarray(calib_width), max_iter
+    )
     logger.debug(
         "calibration: reconstructed low-res image, shape=%s", central_kspace_img.shape
     )

@@ -4,7 +4,13 @@ import numpy as np
 import pytest
 
 from mrinufft import get_operator
-from mrinufft.extras import cartesian_espirit, cartesian_pisco, low_frequency
+from mrinufft.extras import (
+    cartesian_espirit,
+    cartesian_pisco,
+    espirit,
+    low_frequency,
+    pisco,
+)
 from mrinufft.extras.cartesian import fft, ifft
 from mrinufft.extras.smaps import (
     _chc_exact,
@@ -12,6 +18,7 @@ from mrinufft.extras.smaps import (
     _crop_or_pad,
     _extract_kspace_center,
     _kernel_mask,
+    _nufft_calibration_kspace,
 )
 
 from helpers import CasesTrajectories, assert_correlate, parametrize_array_interface
@@ -323,6 +330,39 @@ def test_noncartesian_low_frequency_matches_ground_truth(
         _phase_reference(smaps_gt)[:, mask],
         slope_err=SLOPE_ERR,
         r_value_err=R_VALUE_ERR,
+    )
+
+
+def test_nufft_calibration_kspace(radial_traj, ksp_data, cartesian_kspace_2d):
+    """The calibration region matches the Cartesian k-space, on a small grid."""
+    calib_width = (8, 7)
+    kspace = _nufft_calibration_kspace(
+        radial_traj, (N, N), ksp_data, "finufft", None, 10, calib_width
+    )
+    assert kspace.shape == (N_COILS, 16, 14)
+    calib = _crop_or_pad(kspace, (N_COILS, *calib_width))
+    expected = _crop_or_pad(cartesian_kspace_2d, (N_COILS, *calib_width))
+    assert _abs_corr(calib, expected) > 0.99
+
+
+@pytest.mark.parametrize("method", [espirit, pisco], ids=["espirit", "pisco"])
+def test_noncartesian_calibration_recovers_smaps(
+    radial_traj, ksp_data, phantom_2d, method
+):
+    """ESPIRiT and PISCO should recover the maps from non-Cartesian data."""
+    _, smaps_gt, mask = phantom_2d
+    est = method(
+        radial_traj,
+        (N, N),
+        kspace_data=ksp_data,
+        backend="finufft",
+        calib_width=12,
+        kernel_size=5,
+    )
+    assert est.dtype == np.complex64
+    assert (
+        _abs_corr(_phase_reference(est)[:, mask], _phase_reference(smaps_gt)[:, mask])
+        > 0.99
     )
 
 
