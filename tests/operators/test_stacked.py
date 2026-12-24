@@ -18,6 +18,7 @@ from helpers import (
     image_from_op,
     kspace_from_op,
     parametrize_array_interface,
+    random_smaps,
     to_interface,
 )
 from mrinufft import get_operator
@@ -189,6 +190,25 @@ def test_stack_reuse(stacked_op):
         **extra,
     )
     assert reuse_op.operator is nufft_2d
+
+
+@mark.backend("finufft")
+@mark.parametrize("sense", [True, False])
+def test_stack_single_precision(sense):
+    """Single precision samples give single precision outputs."""
+    samples, shape = CasesTrajectories().case_random2D(M=100, N=16)
+    shape = (*shape, 14)
+    stacked = MRIStackedNUFFT(
+        samples=samples.astype(np.float32),
+        shape=shape,
+        backend="finufft",
+        z_index=np.arange(0, 14, 2),
+        n_coils=2,
+        smaps=random_smaps(2, shape) if sense else None,
+    )
+    ksp = stacked.op(image_from_op(stacked))
+    assert ksp.dtype == np.complex64
+    assert stacked.adj_op(ksp).dtype == np.complex64
 
 
 def test_stacked2traj3d():
