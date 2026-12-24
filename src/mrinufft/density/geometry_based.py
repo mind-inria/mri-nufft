@@ -4,7 +4,7 @@ import itertools
 import logging
 
 import numpy as np
-from scipy.spatial import Voronoi, cKDTree
+from scipy.spatial import KDTree, Voronoi
 
 from .utils import flat_traj, _normalize_weights, register_density
 
@@ -265,7 +265,7 @@ def gdcf(traj, shape, max_pairs=5_000_000):
     points, inverse, counts = np.unique(
         traj * np.asarray(shape), axis=0, return_inverse=True, return_counts=True
     )
-    tree = cKDTree(points)
+    tree = KDTree(points)
     n_pairs = np.cumsum(tree.query_ball_point(points, 1.0, return_length=True))
 
     overlap = np.empty(len(points))
@@ -274,7 +274,7 @@ def gdcf(traj, shape, max_pairs=5_000_000):
         done = n_pairs[start - 1] if start > 0 else 0
         stop = np.searchsorted(n_pairs, done + max_pairs, side="right")
         stop = max(start + 1, stop)
-        pairs = cKDTree(points[start:stop]).sparse_distance_matrix(
+        pairs = KDTree(points[start:stop]).sparse_distance_matrix(
             tree, 1.0, output_type="ndarray"
         )
         overlap[start:stop] = np.bincount(
