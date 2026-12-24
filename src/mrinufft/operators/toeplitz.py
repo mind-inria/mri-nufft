@@ -1,7 +1,8 @@
 """Toeplitz approximation of the Auto-adjoint operator for NUFFT."""
 
 import os
-from functools import partial
+from functools import cached_property, partial
+from itertools import product
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -9,6 +10,7 @@ from numpy.typing import NDArray
 
 from mrinufft._array_compat import (
     Array,
+    auto_cast,
     with_numpy_cupy,
     get_array_module,
     is_cuda_array,
@@ -22,7 +24,15 @@ from mrinufft.operators.base import FourierOperatorBase
 
 if CUPY_AVAILABLE:
     import cupy as cp
-    from mrinufft.operators.gpu_utils import _coil_combine_kernel
+    from mrinufft.operators.gpu_utils import (
+        _coil_combine_kernel,
+        _toeplitz_accumulate_kernel,
+        _toeplitz_modulate_kernel,
+    )
+
+# Number of voxels above which the 3D Gram operator splits the zero-padded FFT.
+# Below, the padded image fits in the cache of the GPU and a single FFT is faster.
+_MIN_SIZE_SPLIT_FFT = 2**19
 
 
 def _n_threads() -> int:
@@ -106,7 +116,8 @@ def compute_toeplitz_kernel(
     if backup_density is not None:
         nufft.density = backup_density
         nufft._density_method = backup_density_method
-    scale = 1 / nufft.norm_factor
+    # A numpy scalar would promote the kernel to double precision.
+    scale = 1 / float(nufft.norm_factor)
 
     # T = A^H W A is Hermitian for real weights, so its circulant spectrum (the
     # frequency-domain kernel) is real. `kernel` only holds the non-redundant
@@ -297,6 +308,38 @@ def apply_toeplitz_kernel(
     return result[tl_corner].reshape(img_shape)
 
 
+def _apply_toeplitz_kernel_split(image, toeplitz_kernel, phases, tmp, out):
+    """Apply the 3D Toeplitz kernel on GPU, without the zero-padded array.
+
+    The bins ``2k + p`` of the FFT of size ``2N`` of the zero-padded image are the
+    FFT of size ``N`` of the image modulated by ``exp(-i * pi * p * n / N)``. The 8
+    parities ``p`` are convolved one after the other, and only need an array of the
+    size of the image.
+
+    Parameters
+    ----------
+    image: cp.ndarray
+        The 3D image.
+    toeplitz_kernel: cp.ndarray
+        The Toeplitz kernel, of twice the size of the image.
+    phases: list[tuple[cp.ndarray, cp.ndarray]]
+        For each axis, the modulation of the even and odd bins.
+    tmp, out: cp.ndarray
+        Work array and result, of the size of the image. They can not overlap with it.
+    """
+    fftn, ifftn, _ = _get_fftns(cp)
+    axes = (0, 1, 2)
+    out.fill(0)
+    for parity in product((0, 1), repeat=3):
+        modulation = [phase[p] for phase, p in zip(phases, parity)]
+        _toeplitz_modulate_kernel(image, *modulation, tmp)
+        ksp = fftn(tmp, axes=axes, overwrite_x=True)
+        ksp *= toeplitz_kernel[tuple(slice(p, None, 2) for p in parity)]
+        # norm="forward" does not scale the inverse transform.
+        conv = ifftn(ksp, axes=axes, norm="forward", overwrite_x=True)
+        _toeplitz_accumulate_kernel(conv, *modulation, 1 / toeplitz_kernel.size, out)
+
+
 class _GramOpGpuMixin(FourierOperatorBase):
     """Batched (``n_trans``-chunked) Toeplitz Gram operator for GPU backends.
 
@@ -353,16 +396,46 @@ class _GramOpGpuMixin(FourierOperatorBase):
             data_batched, smaps_batched, b, T, vol, scale, img_d, size=vol
         )
 
-    def _gram_op_raw_device(self, in_d, out_d, padded_array=None):
+    @cached_property
+    def _split_phases(self):
+        """Modulation of the even and odd bins, see `_apply_toeplitz_kernel_split`."""
+        phases = []
+        for axis, n in enumerate(self.shape):
+            odd = np.exp(-1j * np.pi * np.arange(n) / n).astype(self.cpx_dtype)
+            shape = [n if a == axis else 1 for a in range(self.ndim)]
+            odd = cp.asarray(odd.reshape(shape))
+            phases.append((cp.ones_like(odd), odd))
+        return phases
+
+    @property
+    def _gram_splits_fft(self):
+        return self.ndim == 3 and np.prod(self.shape) > _MIN_SIZE_SPLIT_FFT
+
+    def _gram_scratch(self):
+        """Allocate the scratch memory of `_gram_op_raw_device`."""
+        if self._gram_splits_fft:
+            shape = (2, *self.shape)
+        else:
+            shape = (self.n_trans, *(2 * s for s in self.shape))
+        return cp.empty(shape, dtype=self.cpx_dtype)
+
+    def _gram_op_raw_device(self, in_d, out_d, scratch):
         """Apply the Toeplitz Gram operator on device to a (batched) image."""
-        if self._toeplitz_kernel is None:
+        kernel = self._toeplitz_kernel
+        if kernel is None:
             raise ValueError(
                 "Toeplitz Kernel not available. Use ``.compute_toeplitz_kernel``"
             )
-        cp.copyto(
-            out_d,
-            apply_toeplitz_kernel(in_d, self._toeplitz_kernel, padded_array),
-        )
+        if self._gram_splits_fft:
+            # One by one: batching the FFTs is slower on such volumes.
+            tmp, result = scratch
+            for image, out in zip(in_d, out_d):
+                _apply_toeplitz_kernel_split(
+                    image, kernel, self._split_phases, tmp, result
+                )
+                cp.copyto(out, result)
+        else:
+            cp.copyto(out_d, apply_toeplitz_kernel(in_d, kernel, scratch))
         return out_d
 
     @with_numpy_cupy
@@ -387,10 +460,11 @@ class _GramOpGpuMixin(FourierOperatorBase):
         self.check_shape(image=data)
         if not toeplitz:
             return self.adj_op(self.op(data))
+        data = auto_cast(data, self.cpx_dtype)
         if self._toeplitz_kernel is None:
             self.compute_toeplitz_kernel()
-            if is_host_array(self._toeplitz_kernel):
-                self._toeplitz_kernel = cp.asarray(self._toeplitz_kernel)
+        if is_host_array(self._toeplitz_kernel):
+            self._toeplitz_kernel = cp.asarray(self._toeplitz_kernel)
         if self.uses_sense and is_cuda_array(data):
             gram_func = self._gram_op_sense_device
         elif self.uses_sense:
@@ -417,7 +491,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
         # host-side copies of the same image and multiplying separately.
         data_single_d = cp.empty((1, *XYZ), dtype=self.cpx_dtype)
         smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        padded_array = cp.empty((T, *(s * 2 for s in XYZ)), dtype=self.cpx_dtype)
+        scratch = self._gram_scratch()
 
         img_d = cp.zeros((B, *XYZ), dtype=self.cpx_dtype)
         for i in range(B * C // T):
@@ -430,7 +504,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
                 smaps_batched = self.smaps[idx_coils].reshape((T, *XYZ))
             cp.multiply(data_single_d, smaps_batched, out=data_batched)
 
-            self._gram_op_raw_device(data_batched, data_batched, padded_array)
+            self._gram_op_raw_device(data_batched, data_batched, scratch)
             self._accumulate_coil_combine(img_d, i, data_batched, smaps_batched)
         img = img_d.get().reshape((B, 1, *XYZ))
         return img
@@ -446,7 +520,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
         img_d = cp.zeros((B, *XYZ), dtype=self.cpx_dtype)
         smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
         data_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        padded_array = cp.empty((T, *(s * 2 for s in XYZ)), dtype=self.cpx_dtype)
+        scratch = self._gram_scratch()
         for i in range(B * C // T):
             idx_coils = self._coil_slice(i)
             if not self.smaps_cached:
@@ -458,7 +532,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
             # caller's image view, instead of gathering (and copying) a
             # redundant T-way repeat of it via fancy indexing.
             cp.multiply(image_dataf[(i * T) // C], smaps_batched, out=data_batched)
-            self._gram_op_raw_device(data_batched, data_batched, padded_array)
+            self._gram_op_raw_device(data_batched, data_batched, scratch)
 
             self._accumulate_coil_combine(img_d, i, data_batched, smaps_batched)
         img_d = img_d.reshape((B, 1, *XYZ))
@@ -473,10 +547,10 @@ class _GramOpGpuMixin(FourierOperatorBase):
         else:
             img_d = img_d.reshape((B * C, *XYZ))
         data_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        padded_array = cp.empty((T, *(s * 2 for s in XYZ)), dtype=self.cpx_dtype)
+        scratch = self._gram_scratch()
         for i in range(B * C // T):
             data_batched.set(image_dataf[i * T : (i + 1) * T])
-            self._gram_op_raw_device(data_batched, data_batched, padded_array)
+            self._gram_op_raw_device(data_batched, data_batched, scratch)
             img_d[i * T : (i + 1) * T] = data_batched.get()
         img_d = img_d.reshape((B, C, *XYZ))
         return img_d
@@ -486,7 +560,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
         XYZ = self.shape
 
         image_data = cp.asarray(data).reshape(B * C, *XYZ)
-        padded_array = cp.empty((T, *(s * 2 for s in XYZ)), dtype=self.cpx_dtype)
+        scratch = self._gram_scratch()
 
         if img_d is None:
             img_d = cp.empty((B * C, *XYZ), dtype=self.cpx_dtype)
@@ -497,7 +571,7 @@ class _GramOpGpuMixin(FourierOperatorBase):
             self._gram_op_raw_device(
                 image_data[i * T : (i + 1) * T],
                 img_d[i * T : (i + 1) * T],
-                padded_array,
+                scratch,
             )
         img_d = img_d.reshape((B, C, *XYZ))
         return img_d

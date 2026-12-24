@@ -269,6 +269,8 @@ def test_interface_gram(operator, array_interface, image_data):
     AHA_img = operator.adj_op(operator.op(image_data_))
     G_img = operator.gram_op(image_data_)
     assert G_img.shape == AHA_img.shape
+    if not operator.backend.startswith("torchkbnufft"):
+        assert operator._toeplitz_kernel.dtype == operator.dtype
 
     AHA_img = from_interface(AHA_img, array_interface)
     G_img = from_interface(G_img, array_interface)
@@ -281,6 +283,29 @@ def test_interface_gram(operator, array_interface, image_data):
     else:
         rtol = 2e-4
     npt.assert_allclose(AHA_img, G_img, rtol=rtol, atol=1e-4)
+
+
+@mark.parametrize("backend", param_backends("cufinufft", "gpunufft"))
+@mark.parametrize("sense", [False, True], ids=["calibless", "sense"])
+@parametrize_array_interface("numpy", "cupy")
+def test_gram_split_fft(monkeypatch, backend, sense, array_interface):
+    """Splitting the FFT of the Toeplitz Gram operator does not change its result."""
+    # The axes of this case have different sizes.
+    samples, shape = CasesTrajectories().case_random3D()
+    operator = get_operator(backend)(
+        samples,
+        shape,
+        n_coils=4,
+        n_batchs=2,
+        n_trans=2 if backend == "cufinufft" else 1,
+        smaps=random_smaps(4, shape) if sense else None,
+    )
+    operator.compute_toeplitz_kernel()
+    image = to_interface(image_from_op(operator), array_interface)
+    padded = from_interface(operator.gram_op(image), array_interface)
+    monkeypatch.setattr("mrinufft.operators.toeplitz._MIN_SIZE_SPLIT_FFT", 0)
+    split = from_interface(operator.gram_op(image), array_interface)
+    npt.assert_allclose(split, padded, rtol=1e-4, atol=1e-6 * abs(padded).max())
 
 
 @mark.backend("cufinufft")
