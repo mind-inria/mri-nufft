@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum, EnumMeta, StrEnum
@@ -193,6 +194,39 @@ class SI:
     gauss = 1e-4  # T to Gauss conversion factor
 
 
+def normalize_frequency_bands(
+    bands: Sequence[tuple[float, float]],
+) -> tuple[tuple[float, float], ...]:
+    """Validate frequency bands, and convert them to a tuple of tuples of floats.
+
+    Parameters
+    ----------
+    bands : Sequence[tuple[float, float]]
+        Frequency bands ``(low, high)`` in Hz.
+
+    Returns
+    -------
+    tuple[tuple[float, float], ...]
+        The same bands, in the same order.
+
+    Raises
+    ------
+    ValueError
+        If a band does not satisfy ``0 <= low < high < inf``.
+    """
+    normalized = []
+    for band in bands:
+        if np.shape(band) != (2,):
+            raise ValueError(f"A frequency band must be a pair (low, high), got {band}")
+        low, high = float(band[0]), float(band[1])
+        if not 0 <= low < high < np.inf:
+            raise ValueError(
+                f"A frequency band must satisfy 0 <= low < high < inf, got {band}"
+            )
+        normalized.append((low, high))
+    return tuple(normalized)
+
+
 @dataclass(frozen=True)
 class Hardware:
     """
@@ -212,6 +246,10 @@ class Hardware:
         Gradient raster time in seconds. Defaults to 10 us.
     field_strength : float
         Magnetic field strength in Tesla. Defaults to 3.0 T.
+    forbidden_bands : Sequence[tuple[float, float]]
+        Frequency bands ``(low, high)`` in Hz that the gradient waveforms should
+        avoid, typically around the mechanical resonances of the gradient coils.
+        Defaults to no band. See `check_forbidden_bands`.
 
     Attributes
     ----------
@@ -230,6 +268,11 @@ class Hardware:
     These values can be adjusted based on the specific hardware being used for MRI
     acquisition.
 
+    The forbidden bands are specific to each gradient system, and are not known for
+    the configurations provided here: they have to be set from the documentation of
+    the scanner, e.g. with
+    ``dataclasses.replace(hardware, forbidden_bands=[(low, high)])``.
+
     For convenience, we define several common hardware configurations,
 
     """
@@ -240,6 +283,13 @@ class Hardware:
     min_dwell_time: float = 1 * SI.nano  # s
     grad_raster_time: float = 10 * SI.micro  # s
     field_strength: float = 3.0  # Tesla
+    forbidden_bands: Sequence[tuple[float, float]] = ()  # Hz
+
+    def __post_init__(self):
+        """Validate the forbidden bands, and make them hashable."""
+        object.__setattr__(
+            self, "forbidden_bands", normalize_frequency_bands(self.forbidden_bands)
+        )
 
     @property
     def raster_time(self) -> float:
