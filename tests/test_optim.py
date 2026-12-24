@@ -5,9 +5,16 @@ import numpy.testing as npt
 from pytest import fixture, mark
 
 from mrinufft import get_operator
-from mrinufft.extras import cg
+from mrinufft.extras import cg, get_optimizer
 
-from helpers import kspace_from_op
+from helpers import (
+    from_interface,
+    kspace_from_op,
+    param_backends,
+    parametrize_array_interface,
+    random_smaps,
+    to_interface,
+)
 
 SHAPE = (12, 12)
 N_COILS = 3
@@ -65,8 +72,32 @@ def test_cg_scale(operator, kspace):
 
 
 @mark.backend("finufft")
-def test_cg_keeps_inputs(operator, kspace):
+@mark.parametrize("optim", ["cg", "lsqr", "lsmr"])
+def test_solvers_keep_inputs(operator, kspace, optim):
     """The initial guess is not modified."""
     x_init = np.ones((N_COILS, *SHAPE), dtype=np.complex128)
-    cg(operator, kspace, x_init=x_init, max_iter=2)
+    operator.pinv_solver(kspace, optim, x_init=x_init, max_iter=2)
     npt.assert_array_equal(x_init, 1)
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft"))
+@parametrize_array_interface("numpy", "cupy")
+@mark.parametrize("damp", [0.0, 0.5])
+@mark.parametrize("optim", ["lsqr", "lsmr"])
+def test_batched_solvers(backend, array_interface, damp, optim):
+    """LSQR and LSMR solve each batch as CG does, from host or GPU data."""
+    samples = np.random.default_rng(0).uniform(-0.5, 0.5, (600, 2)).astype(np.float32)
+    batched = get_operator(backend)(
+        samples,
+        SHAPE,
+        n_coils=N_COILS,
+        n_batchs=2,
+        smaps=random_smaps(N_COILS, SHAPE),
+    )
+    kspace = kspace_from_op(batched) * np.float32([1, 10])[:, None, None]
+    kspace = to_interface(kspace, array_interface)
+    x = get_optimizer(optim)(batched, kspace, damp=damp, max_iter=50)
+    expected = cg(batched, kspace, damp=damp, max_iter=50, tol=1e-6)
+    x, expected = (from_interface(a, array_interface) for a in (x, expected))
+    for x_, expected_ in zip(x, expected, strict=True):
+        npt.assert_allclose(x_, expected_, atol=1e-3 * abs(expected_).max())
