@@ -282,3 +282,49 @@ def test_check_shape():
         operator.check_shape(ksp=np.zeros((1, operator.n_samples + 10)))
     with pytest.raises(ValueError):
         operator.check_shape()
+
+
+@pytest.mark.backend("cufinufft")
+@pytest.mark.parametrize("gpu_method", [0, 3, (2, 1)])
+def test_cufinufft_gpu_method(gpu_method):
+    """The spreading method can be set per type of transform."""
+    kspace_locs, shape = CasesTrajectories().case_radial3D()
+    ref = get_operator("cufinufft")(kspace_locs, shape)
+    assert [plan._opts.gpu_method for plan in ref.raw_op.plans[1:]] == [3, 2]
+    operator = get_operator("cufinufft")(kspace_locs, shape, gpu_method=gpu_method)
+    image, kspace = image_from_op(ref), kspace_from_op(ref)
+    npt.assert_allclose(operator.op(image), ref.op(image), rtol=1e-3, atol=1e-4)
+    npt.assert_allclose(
+        operator.adj_op(kspace), ref.adj_op(kspace), rtol=1e-3, atol=1e-4
+    )
+
+
+@pytest.mark.backend("cufinufft")
+def test_cufinufft_gpu_method_fallback(monkeypatch):
+    """Only the default method falls back if it lacks shared memory."""
+    from mrinufft.operators.interfaces import cufinufft
+
+    def plan(*args, gpu_method, **kwargs):
+        if gpu_method != 0:
+            raise RuntimeError("Error creating plan.")
+        return create_plan(*args, gpu_method=gpu_method, **kwargs)
+
+    create_plan = cufinufft.Plan
+    monkeypatch.setattr(cufinufft, "Plan", plan)
+    kspace_locs, shape = CasesTrajectories().case_random2D()
+    operator = get_operator("cufinufft")(kspace_locs, shape)
+    assert [plan._opts.gpu_method for plan in operator.raw_op.plans[1:]] == [0, 0]
+    with pytest.raises(RuntimeError):
+        get_operator("cufinufft")(kspace_locs, shape, gpu_method=(3, 2))
+
+
+@pytest.mark.backend("cufinufft")
+def test_cufinufft_grad_plan_options():
+    """The trajectory gradient plan shares the options of the other plans."""
+    kspace_locs, shape = CasesTrajectories().case_random2D()
+    operator = get_operator("cufinufft")(
+        kspace_locs, shape, eps=1e-4, upsampfac=1.25, gpu_method=(3, 1), isign=None
+    )
+    operator._make_plan_grad()
+    opts = operator.raw_op.grad_plan._opts
+    assert (opts.upsampfac, opts.gpu_method) == (1.25, 1)

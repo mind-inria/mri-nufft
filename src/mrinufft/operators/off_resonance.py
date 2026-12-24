@@ -5,7 +5,12 @@ from collections.abc import Callable
 from scipy.ndimage import zoom
 from typing import TYPE_CHECKING
 
-from mrinufft._array_compat import with_numpy_cupy, CUPY_AVAILABLE
+from mrinufft._array_compat import (
+    CUPY_AVAILABLE,
+    _get_device,
+    _to_numpy_cupy,
+    with_numpy_cupy,
+)
 import numpy as np
 from numpy.typing import NDArray
 
@@ -105,7 +110,6 @@ class MRIFourierCorrected(FourierOperatorBase):
 
         self.compute_interpolator(interpolator, complex_field_map, readout_time, mask)
 
-    @with_numpy_cupy
     def compute_interpolator(
         self,
         interpolators: str | dict | tuple[NDArray, NDArray] | OrcMethod,
@@ -115,12 +119,21 @@ class MRIFourierCorrected(FourierOperatorBase):
     ):
         """Decompose the field-map in space and time-wise interpolators.
 
-        Sets the B and C attributes.
+        Sets the B and C attributes, on the device of the interpolators if they
+        are given explicitly, and on the one of the field map otherwise.
         """
+        # The leading array sets the device. The explicit interpolators are nested
+        # in a tuple, where it is not looked for.
+        leading = field_map
+        if isinstance(interpolators, tuple | list):
+            leading = interpolators[0]
+        (interpolators, field_map, readout_time, mask), _ = _to_numpy_cupy(
+            (interpolators, field_map, readout_time, mask), device=_get_device(leading)
+        )
         self.readout_time = readout_time
         self.n_shots = 1
 
-        # with_numpy_cupy passes tuples of arrays on as lists.
+        # _to_numpy_cupy passes tuples of arrays on as lists.
         if isinstance(interpolators, tuple | list):
             B, C = interpolators
             try:

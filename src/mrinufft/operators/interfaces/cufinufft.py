@@ -1,12 +1,15 @@
 """Provides Operator for MR Image processing on GPU."""
 
 import weakref
+from contextlib import contextmanager
 from functools import cached_property
+from typing import Any, ClassVar
 
 import numpy as np
 from numpy.typing import NDArray
 
 from mrinufft._array_compat import (
+    Array,
     CUPY_AVAILABLE,
     _array_to_cupy,
     _array_to_numpy,
@@ -28,6 +31,13 @@ from mrinufft.operators.base import (
 )
 from mrinufft.operators.gpu_utils import nvtx_mark
 from mrinufft.operators.toeplitz import _GramOpGpuMixin
+
+if CUPY_AVAILABLE:
+    from mrinufft.operators.gpu_utils import (
+        _coil_multiply_kernel,
+        _residual_kernel,
+        _weighted_residual_kernel,
+    )
 
 CUFINUFFT_AVAILABLE = CUPY_AVAILABLE
 try:
@@ -51,12 +61,40 @@ OPTS_FIELD_DECODE = {
 DTYPE_R2C = {"float32": "complex64", "float64": "complex128"}
 
 
+def _is_page_locked(ptr: int, nbytes: int) -> bool:
+    """Check that both ends of a host buffer are page-locked."""
+    ends = (ptr, ptr + nbytes - 1)
+    memory_type_host = 1  # cudaMemoryTypeHost, 0 is for pageable memory.
+    return all(
+        cp.cuda.runtime.pointerGetAttributes(end).type == memory_type_host
+        for end in ends
+    )
+
+
+def _create_plan(
+    typ: int, *args, gpu_method: int | tuple[int, int] | None = None, **kwargs
+) -> "Plan":
+    """Create the cufinufft plan of type ``typ``, see `MRICufiNUFFT` for the method."""
+    if gpu_method is None:
+        try:
+            return _create_plan(typ, *args, gpu_method=(3, 2), **kwargs)
+        except RuntimeError:
+            # The kernel may not fit in the shared memory (3D and small eps), only
+            # the automatic choice then falls back on another method.
+            gpu_method = 0
+    if gpu_method == 3:  # Only exists for spreading.
+        gpu_method = (3, 0)
+    if not isinstance(gpu_method, int):
+        gpu_method = gpu_method[typ - 1]
+    return Plan(typ, *args, gpu_method=gpu_method, **kwargs)
+
+
 class RawCufinufftPlan:
     """Light wrapper around the guru interface of finufft."""
 
     def __init__(
         self,
-        samples: NDArray,
+        samples: Array,
         shape: tuple[int, ...],
         n_trans: int = 1,
         eps: float = 1e-6,
@@ -66,6 +104,7 @@ class RawCufinufftPlan:
         self.ndim = len(shape)
         self.eps = float(eps)
         self.n_trans = n_trans
+        self.plan_kwargs = kwargs
         self._dtype = samples.dtype
         # the first element is dummy to index type 1 with 1
         # and type 2 with 2.
@@ -90,7 +129,7 @@ class RawCufinufftPlan:
         return plan
 
     def _make_plan(self, typ, **kwargs):
-        self.plans[typ] = Plan(
+        self.plans[typ] = _create_plan(
             typ,
             self.shape,
             self.n_trans,
@@ -100,7 +139,7 @@ class RawCufinufftPlan:
         )
         self.plans[typ]._nk = 0  # no type3 points.
 
-    def _set_pts(self, typ, samples: NDArray):
+    def _set_pts(self, typ, samples: Array):
         plan = self.grad_plan if typ == "grad" else self.plans[typ]
         if plan is None:
             raise ValueError(f"Plan of type {typ} has not been initialized.")
@@ -186,6 +225,12 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         non-blocking CUDA streams. This overlaps H2D/D2H copies with
         cufinufft compute across batches, at the cost of extra pinned
         host buffers and device buffers (roughly 2x the per-batch memory).
+    gpu_method: int or tuple[int, int], optional
+        Spreading and interpolation method of cufinufft, for both types of
+        transforms or as a ``(type 1, type 2)`` pair. ``0`` lets cufinufft choose.
+        ``3`` (output driven) only exists for type 1, type 2 then uses ``0``.
+        The default is ``(3, 2)``, or ``0`` if the GPU does not have enough shared
+        memory for it.
     kwargs :
         Extra kwargs for the raw cufinufft operator
 
@@ -197,6 +242,10 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
     n_coils, img_shape) for op (type2) and (n_batch, n_coils, n_samples) for
     adjoint (type1). and in contiguous memory order.
 
+    Most of the time is spent in cufinufft, and depends on its options. If a
+    relative error of 1e-4 is acceptable, ``eps=1e-4, upsampfac=1.25`` is faster
+    in 3D and reduces the memory used.
+
     For now only single precision (float32 and complex64) is supported
 
     See Also
@@ -207,6 +256,10 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
     backend = "cufinufft"
     available = CUFINUFFT_AVAILABLE and CUPY_AVAILABLE
     autograd_available = True
+
+    # Host memory page-locked by `_host_register`, as {(address, size): finalizer}.
+    # Page-locking is process-wide, hence shared by all the operators.
+    _host_registry: ClassVar[dict[tuple[int, int], weakref.finalize]] = {}
 
     def __init__(
         self,
@@ -239,7 +292,6 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         self.n_batchs = n_batchs
         self.n_trans = n_trans
         self.async_transfer = async_transfer
-        self._host_registry = {}
         self.squeeze_dims = squeeze_dims
         self.n_coils = n_coils
         self.autograd_available = True
@@ -293,6 +345,11 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ----------
         new_smaps: C-ordered ndarray or a GPUArray.
         """
+        if getattr(self, "_smaps", None) is not None:
+            # The device-data paths H2D-copy straight from the pinned smaps (async,
+            # as they are pinned) and return without syncing: let pending copies
+            # finish before the memory is overwritten or reused.
+            cp.cuda.get_current_stream().synchronize()
         if new_smaps is not None and hasattr(self, "smaps_cached"):
             C = new_smaps.shape[0]
             XYZ = new_smaps.shape[1:]
@@ -317,12 +374,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                     self._smaps = pin_memory(
                         new_smaps.astype(self.cpx_dtype, copy=False)
                     )
-                    self._smap_d = cp.empty(self.shape, dtype=self.cpx_dtype)
                 else:
-                    # The device-data paths H2D-copy straight from this pinned
-                    # buffer (async, as it is pinned) and return without
-                    # syncing: let pending copies finish before overwriting it.
-                    cp.cuda.get_current_stream().synchronize()
                     np.copyto(self._smaps, new_smaps.astype(self.cpx_dtype, copy=False))
         else:
             self._smaps = new_smaps
@@ -388,29 +440,22 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         """
         self.check_shape(image=data, ksp=ksp_d)
         data = auto_cast(data, self.cpx_dtype)
-        # Dispatch to special case. The *_device variants are also called
-        # directly by other operators (e.g. MRIStackedNUFFTGPU), which
-        # apply their own normalization on top -- they must keep returning
-        # an unnormalized result, so `op` normalizes for them here. The
-        # *_host variants are only used through this wrapper, so they
-        # normalize their own result in-place, on-device, before any
-        # device->host copy: multiplying by the reciprocal is much faster
-        # than dividing (complex/real division is poorly vectorized,
-        # ~5-6x slower for the same array), and doing it on the GPU avoids
-        # a slow single-threaded host-side pass over what can be a
-        # multi-GiB array.
+        # Dispatch to special case. The calibless device variants are also called
+        # directly by other operators (e.g. MRIStackedNUFFTGPU), which apply
+        # their own normalization on top: they return an unnormalized result,
+        # normalized here. The other variants normalize their own result, merged
+        # in one of their kernels or at least on the GPU: a host-side pass over
+        # what can be a multi-GiB array is single-threaded, and much slower.
+        needs_norm = False
         if self.uses_sense and is_cuda_array(data):
             op_func = self._op_sense_device
-            needs_norm = True
         elif self.uses_sense:
             op_func = self._op_sense_host
-            needs_norm = False
         elif is_cuda_array(data):
             op_func = self._op_calibless_device
             needs_norm = True
         else:
             op_func = self._op_calibless_host
-            needs_norm = False
 
         ret = op_func(data, ksp_d)
         if needs_norm:
@@ -443,19 +488,29 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ``anchor`` (the array whose lifetime owns that memory -- ``arr``
         itself if not given explicitly) is garbage collected.
 
-        Returns True on success. On failure (e.g. the memory cannot be
-        pinned), returns False so the caller can fall back to the
-        synchronous path rather than silently doing unsafe transfers.
+        Returns True on success, including if the memory was already
+        page-locked, by another operator or by the user. On failure (e.g. the
+        memory cannot be pinned), returns False so the caller can fall back to
+        the synchronous path rather than silently doing unsafe transfers.
         """
         anchor = arr if anchor is None else anchor
         ptr = arr.ctypes.data
         key = (ptr, arr.nbytes)
-        fin = self._host_registry.get(key)
-        if fin is not None and fin.alive:
-            return True
+        # Copied, as a finalizer may remove its entry at any time.
+        for (start, size), fin in list(self._host_registry.items()):
+            if not fin.alive or ptr + arr.nbytes <= start or start + size <= ptr:
+                continue
+            if start <= ptr and ptr + arr.nbytes <= start + size:
+                return True
+            # Memory registered in part only can not be registered again.
+            self.log.warning("Overlapping host arrays, async_transfer is disabled.")
+            return False
         try:
             cp.cuda.runtime.hostRegister(ptr, arr.nbytes, 0)
-        except Exception:
+        except Exception as e:
+            if _is_page_locked(ptr, arr.nbytes):
+                return True
+            self.log.warning("async_transfer is disabled, page-locking failed: %s", e)
             return False
 
         registry = self._host_registry
@@ -488,35 +543,43 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             return None
         return contig.reshape(shape) if shape is not None else contig
 
-    def _op_sense_device(self, data, ksp_d=None):
+    def _apply_smaps(self, i, image_d, coil_img_d, scale=1.0):
+        """``coil_img_d[t] = scale * image_d * smaps[t]``, for the coils of chunk i.
+
+        A chunk's T coils share a single batch (see `_coil_slice`), so a single
+        image is broadcast against its T smaps.
+        """
         if self.smaps is None:
             raise RuntimeError("SENSE path called without smaps.")
+        smaps = self.smaps[self._coil_slice(i)]
+        if not self.smaps_cached:
+            coil_img_d.set(smaps)
+            smaps = coil_img_d
+        _coil_multiply_kernel(image_d, smaps, scale, coil_img_d)
+
+    def _residual(self, ksp_d, obs_d, scale):
+        """``ksp_d = scale * density * (scale * ksp_d - obs_d)``, in place."""
+        if self.uses_density:
+            _weighted_residual_kernel(obs_d, self.density, scale, ksp_d)
+        else:
+            _residual_kernel(obs_d, scale, ksp_d)
+
+    def _op_sense_device(self, data, ksp_d=None):
         T, B, C = self.n_trans, self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
-        data = cp.asarray(data)
-        image_dataf = cp.reshape(data, (B, *XYZ))
+        image_dataf = cp.asarray(data).reshape((B, *XYZ))
         if ksp_d is None:
             ksp_d = cp.empty((B * C, K), dtype=self.cpx_dtype)
-        smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        data_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        ksp_d = ksp_d.reshape((B * C, K))
+        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        inv_norm = 1.0 / self.norm_factor
         for i in range((B * C) // T):
-            idx_coils = self._coil_slice(i)
-            if not self.smaps_cached:
-                smaps_batched.set(self.smaps[idx_coils].reshape((T, *XYZ)))
-            else:
-                smaps_batched = self.smaps[idx_coils].reshape((T, *XYZ))
-            # A chunk's T coils share a single batch (see `_coil_slice`):
-            # a single fused broadcast-multiply kernel straight from the
-            # caller's image view, instead of gathering (and copying) a
-            # redundant T-way repeat of it via fancy indexing.
-            cp.multiply(image_dataf[(i * T) // C], smaps_batched, out=data_batched)
-            self._op(data_batched, ksp_d[i * T : (i + 1) * T])
+            self._apply_smaps(i, image_dataf[(i * T) // C], coil_img_d, inv_norm)
+            self._op(coil_img_d, ksp_d[i * T : (i + 1) * T])
 
         return ksp_d.reshape((B, C, K))
 
     def _op_sense_host(self, data, ksp=None):
-        if self.smaps is None:
-            raise RuntimeError("SENSE path called without smaps.")
         T, B, C = self.n_trans, self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
         if ksp is None:
@@ -531,24 +594,14 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ksp_flat = ksp.reshape((B * C, K))
         dataf = data.reshape((B, *XYZ))
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        # A chunk's T coils share a single batch (see `_coil_slice`), so
-        # only one copy of that image needs to cross PCIe; broadcasting it
-        # against the T smaps directly with `cp.multiply(..., out=...)` (a
-        # single fused kernel) is much cheaper than gathering T redundant
-        # host-side copies of the same image and multiplying separately.
-        data_single_d = cp.empty((1, *XYZ), dtype=self.cpx_dtype)
-        ksp_batched = cp.zeros((T, K), dtype=self.cpx_dtype)
+        image_d = cp.empty(XYZ, dtype=self.cpx_dtype)
+        ksp_batched = cp.empty((T, K), dtype=self.cpx_dtype)
         inv_norm = 1.0 / self.norm_factor
         for i in range(n_call):
-            idx_coils = self._coil_slice(i)
-            data_single_d[0].set(dataf[(i * T) // C])
-            if not self.smaps_cached:
-                coil_img_d.set(self.smaps[idx_coils])
-            else:
-                cp.copyto(coil_img_d, self.smaps[idx_coils])
-            coil_img_d *= data_single_d
+            if (i * T) % C == 0:
+                image_d.set(dataf[(i * T) // C])
+            self._apply_smaps(i, image_d, coil_img_d, inv_norm)
             self._op(coil_img_d, ksp_batched)
-            ksp_batched *= inv_norm
             ksp_flat[i * T : (i + 1) * T] = ksp_batched.get()
         return ksp_flat.reshape((B, C, K))
 
@@ -572,21 +625,15 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             return None
 
         h2d_stream, d2h_stream = self._get_async_streams()
-        # `n_trans` divides `n_coils` (enforced in `__init__`), so every
-        # chunk's T coils belong to a single, constant batch -- only one
-        # copy of that image is needed, broadcast against the T smaps
-        # during the multiply, instead of T redundant copies of the same
-        # image transferred and stored.
-        data_batched_d = [cp.empty((1, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
+        image_d = [cp.empty(XYZ, dtype=self.cpx_dtype) for _ in range(2)]
         coil_img_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
         ksp_batched_d = [cp.empty((T, K), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
         inv_norm = 1.0 / self.norm_factor
 
         def prefetch(i):
-            if self.smaps is None:
-                raise RuntimeError("SENSE path called without smaps.")
             b = i % 2
             if i >= 2:
                 # buffer slot b is still being read by the compute
@@ -595,15 +642,9 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                 # dataf/self.smaps are read directly (in place,
                 # host-registered), not staged into a shared buffer.
                 h2d_stream.wait_event(compute_done[b])
-            batch_idx = (i * T) // C
-            idx_coils = self._coil_slice(i)
             with h2d_stream:
-                data_batched_d[b][0].set(dataf[batch_idx])
-                if not self.smaps_cached:
-                    coil_img_d[b].set(self.smaps[idx_coils])
-                else:
-                    cp.copyto(coil_img_d[b], self.smaps[idx_coils])
-                coil_img_d[b] *= data_batched_d[b]
+                image_d[b].set(dataf[(i * T) // C])
+                self._apply_smaps(i, image_d[b], coil_img_d[b], inv_norm)
             h2d_done[b].record(h2d_stream)
 
         prefetch(0)
@@ -612,16 +653,15 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._op(coil_img_d[b], ksp_batched_d[b])
-            # Scale on-device (cheap, GPU-parallel) rather than the
-            # returned host array afterward (single-threaded, and much
-            # slower for large arrays -- see `op`/`adj_op`).
-            ksp_batched_d[b] *= inv_norm
             compute_done[b].record()
             d2h_stream.wait_event(compute_done[b])
             ksp_batched_d[b].get(
                 out=ksp_flat[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return ksp_flat.reshape((B, C, K))
 
@@ -631,6 +671,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         data = cp.asarray(data).reshape(B * C, *XYZ)
         if ksp_d is None:
             ksp_d = cp.empty((B * C, K), dtype=self.cpx_dtype)
+        ksp_d = ksp_d.reshape(B * C, K)
         for i in range((B * C) // T):
             self._op(
                 data[i * T : (i + 1) * T],
@@ -687,6 +728,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         ksp_d = [cp.empty((T, K), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
         inv_norm = 1.0 / self.norm_factor
 
         def prefetch(i):
@@ -706,6 +748,8 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._op(coil_img_d[b], ksp_d[b])
             # Scale on-device (cheap, GPU-parallel) rather than the
             # returned host array afterward (single-threaded, and much
@@ -716,6 +760,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             ksp_d[b].get(
                 out=ksp_flat[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return ksp_flat.reshape((B, C, K))
 
@@ -739,20 +784,17 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         """
         self.check_shape(image=img_d, ksp=coeffs)
         coeffs = auto_cast(coeffs, self.cpx_dtype)
-        # See the comment in `op` for why the device variants need
-        # normalizing here while the host variants normalize themselves.
+        # See the comment in `op` for the normalization.
+        needs_norm = False
         if self.uses_sense and is_cuda_array(coeffs):
             adj_op_func = self._adj_op_sense_device
-            needs_norm = True
         elif self.uses_sense:
             adj_op_func = self._adj_op_sense_host
-            needs_norm = False
         elif is_cuda_array(coeffs):
             adj_op_func = self._adj_op_calibless_device
             needs_norm = True
         else:
             adj_op_func = self._adj_op_calibless_host
-            needs_norm = False
 
         ret = adj_op_func(coeffs, img_d)
         if needs_norm:
@@ -769,24 +811,27 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         coeffs = cp.asarray(coeffs).reshape(B * C, K)
         # Allocate memory
         if img_d is None:
-            img_d = cp.zeros((B, *XYZ), dtype=self.cpx_dtype)
+            img_d = cp.empty((B, *XYZ), dtype=self.cpx_dtype)
+        img_d.fill(0)
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
         if self.uses_density:
-            ksp_new = cp.empty((T, K), dtype=self.cpx_dtype)
-        smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+            ksp_weighted = cp.empty((T, K), dtype=self.cpx_dtype)
+        if not self.smaps_cached:
+            smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        inv_norm = 1.0 / self.norm_factor
         for i in range((B * C) // T):
             idx_coils = self._coil_slice(i)
             if not self.smaps_cached:
                 smaps_batched.set(self.smaps[idx_coils])
             else:
                 smaps_batched = self.smaps[idx_coils]
+            ksp_batched = coeffs[i * T : (i + 1) * T]
             if self.uses_density:
-                cp.copyto(ksp_new, coeffs[i * T : (i + 1) * T])
-                ksp_new *= self.density
-            else:
-                ksp_new = coeffs[i * T : (i + 1) * T]
-            self._adj_op(ksp_new, coil_img_d)
-            self._accumulate_coil_combine(img_d, i, coil_img_d, smaps_batched)
+                ksp_batched = cp.multiply(ksp_batched, self.density, out=ksp_weighted)
+            self._adj_op(ksp_batched, coil_img_d)
+            self._accumulate_coil_combine(
+                img_d, i, coil_img_d, smaps_batched, scale=inv_norm
+            )
         img_d = img_d.reshape((B, 1, *XYZ))
         return img_d
 
@@ -815,9 +860,11 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             if ret is not None:
                 return ret
 
-        coeffs_f = coeffs.flatten()
+        coeffs_f = coeffs.reshape(B * C, K)
         coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        if not self.smaps_cached:
+            smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        inv_norm = 1.0 / self.norm_factor
         ksp_batched = cp.empty((T, K), dtype=self.cpx_dtype)
         for i in range(n_call):
             idx_coils = self._coil_slice(i)
@@ -825,13 +872,14 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                 smaps_batched.set(self.smaps[idx_coils])
             else:
                 smaps_batched = self.smaps[idx_coils]
-            ksp_batched.set(coeffs_f[i * T * K : (i + 1) * T * K].reshape(T, K))
+            ksp_batched.set(coeffs_f[i * T : (i + 1) * T])
             if self.uses_density:
                 ksp_batched *= self.density
             self._adj_op(ksp_batched, coil_img_d)
 
-            self._accumulate_coil_combine(img_d, i, coil_img_d, smaps_batched)
-        img_d *= 1.0 / self.norm_factor
+            self._accumulate_coil_combine(
+                img_d, i, coil_img_d, smaps_batched, scale=inv_norm
+            )
         img = img_d.get()
         img = img.reshape((B, 1, *XYZ))
         return img
@@ -856,10 +904,15 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
 
         h2d_stream, _ = self._get_async_streams()
         ksp_batched_d = [cp.empty((T, K), dtype=self.cpx_dtype) for _ in range(2)]
-        smaps_batched_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
-        coil_img_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
+        if not self.smaps_cached:
+            smaps_batched_d = [
+                cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)
+            ]
+        # Only the default stream uses it, one chunk after the other.
+        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        inv_norm = 1.0 / self.norm_factor
 
         def prefetch(i):
             if self.smaps is None:
@@ -872,7 +925,6 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                 # coeffs_reg/self.smaps are read directly (in place,
                 # host-registered), not staged into a shared buffer.
                 h2d_stream.wait_event(compute_done[b])
-            idx_coils = self._coil_slice(i)
             with h2d_stream:
                 # One copy per buffer instead of one per coil: T separate
                 # `.set()`/`copyto()` calls each carry their own Python +
@@ -881,9 +933,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                 # far more than the actual transferred byte count justifies.
                 ksp_batched_d[b].set(coeffs_reg[i * T : (i + 1) * T])
                 if not self.smaps_cached:
-                    smaps_batched_d[b].set(self.smaps[idx_coils])
-                else:
-                    cp.copyto(smaps_batched_d[b], self.smaps[idx_coils])
+                    smaps_batched_d[b].set(self.smaps[self._coil_slice(i)])
                 if self.uses_density:
                     ksp_batched_d[b] *= self.density
             h2d_done[b].record(h2d_stream)
@@ -894,13 +944,14 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
-            self._adj_op(ksp_batched_d[b], coil_img_d[b])
-            self._accumulate_coil_combine(img_d, i, coil_img_d[b], smaps_batched_d[b])
+            self._adj_op(ksp_batched_d[b], coil_img_d)
+            smaps_d = (
+                self.smaps[self._coil_slice(i)]
+                if self.smaps_cached
+                else smaps_batched_d[b]
+            )
+            self._accumulate_coil_combine(img_d, i, coil_img_d, smaps_d, scale=inv_norm)
             compute_done[b].record()
-        # Scale on-device (cheap, GPU-parallel) rather than the returned
-        # host array afterward (single-threaded, and much slower for
-        # large arrays -- see `op`/`adj_op`).
-        img_d *= 1.0 / self.norm_factor
         img = img_d.get()
         img = img.reshape((B, 1, *XYZ))
         return img
@@ -916,8 +967,9 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         img_d = img_d.reshape(B * C, *XYZ)
         for i in range((B * C) // T):
             if self.uses_density:
-                cp.copyto(ksp_batched, coeffs_f[i * T : (i + 1) * T])
-                ksp_batched *= self.density
+                cp.multiply(
+                    coeffs_f[i * T : (i + 1) * T], self.density, out=ksp_batched
+                )
                 self._adj_op(ksp_batched, img_d[i * T : (i + 1) * T])
             else:
                 self._adj_op(
@@ -975,6 +1027,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         img_batched_d = [cp.empty((T, *XYZ), dtype=self.cpx_dtype) for _ in range(2)]
         h2d_done = [cp.cuda.Event() for _ in range(2)]
         compute_done = [cp.cuda.Event() for _ in range(2)]
+        d2h_done = [cp.cuda.Event() for _ in range(2)]
         inv_norm = 1.0 / self.norm_factor
 
         def prefetch(i):
@@ -997,6 +1050,8 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             cp.cuda.get_current_stream().wait_event(h2d_done[b])
             if i + 1 < n_call:
                 prefetch(i + 1)
+            # The output buffer may still be copied to the host.
+            cp.cuda.get_current_stream().wait_event(d2h_done[b])
             self._adj_op(ksp_batched_d[b], img_batched_d[b])
             # Scale on-device (cheap, GPU-parallel) rather than the
             # returned host array afterward (single-threaded, and much
@@ -1007,12 +1062,26 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             img_batched_d[b].get(
                 out=img[i * T : (i + 1) * T], stream=d2h_stream, blocking=False
             )
+            d2h_done[b].record(d2h_stream)
         d2h_stream.synchronize()
         return img.reshape((B, C, *XYZ))
 
     @nvtx_mark()
     def _adj_op(self, coeffs_d, image_d):
         return self.raw_op.type1(coeffs_d, image_d)
+
+    @contextmanager
+    def _single_transform(self):
+        """Swap in plans of a single transform, those of ``raw_op`` run n_trans."""
+        raw_op = self.raw_op
+        if self.n_trans != 1:
+            self.raw_op = RawCufinufftPlan(
+                self._samples, self.shape, eps=raw_op.eps, **raw_op.plan_kwargs
+            )
+        try:
+            yield
+        finally:
+            self.raw_op = raw_op
 
     def data_consistency(self, image_data, obs_data):
         """Compute the data consistency estimation directly on gpu.
@@ -1069,14 +1138,10 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         image_dataf = np.reshape(image_data, (B, *XYZ))
         obs_dataf = np.reshape(obs_data, (B * C, K))
 
-        data_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        # A chunk's T coils share a single batch (see `_coil_slice`), so
-        # only one copy of that image needs to cross PCIe; broadcasting it
-        # against the T smaps directly with `cp.multiply(..., out=...)` (a
-        # single fused kernel) is much cheaper than gathering T redundant
-        # host-side copies of the same image and multiplying separately.
-        data_single_d = cp.empty((1, *XYZ), dtype=self.cpx_dtype)
-        smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        image_d = cp.empty(XYZ, dtype=self.cpx_dtype)
+        if not self.smaps_cached:
+            smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
 
         ksp_batched = cp.empty((T, K), dtype=self.cpx_dtype)
         obs_batched = cp.empty((T, K), dtype=self.cpx_dtype)
@@ -1085,25 +1150,19 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         inv_norm = 1.0 / self.norm_factor
         for i in range(B * C // T):
             idx_coils = self._coil_slice(i)
-            data_single_d[0].set(image_dataf[(i * T) // C])
+            if (i * T) % C == 0:
+                image_d.set(image_dataf[(i * T) // C])
             obs_batched.set(obs_dataf[i * T : (i + 1) * T])
 
             if not self.smaps_cached:
-                smaps_batched.set(self.smaps[idx_coils].reshape((T, *XYZ)))
+                smaps_batched.set(self.smaps[idx_coils])
             else:
-                smaps_batched = self.smaps[idx_coils].reshape((T, *XYZ))
-            cp.multiply(data_single_d, smaps_batched, out=data_batched)
-            self._op(data_batched, ksp_batched)
-
-            ksp_batched *= inv_norm
-            ksp_batched -= obs_batched
-
-            if self.uses_density:
-                ksp_batched *= self.density
-            self._adj_op(ksp_batched, data_batched)
-
-            self._accumulate_coil_combine(grad_d, i, data_batched, smaps_batched)
-        grad_d *= inv_norm
+                smaps_batched = self.smaps[idx_coils]
+            cp.multiply(image_d, smaps_batched, out=coil_img_d)
+            self._op(coil_img_d, ksp_batched)
+            self._residual(ksp_batched, obs_batched, inv_norm)
+            self._adj_op(ksp_batched, coil_img_d)
+            self._accumulate_coil_combine(grad_d, i, coil_img_d, smaps_batched)
         grad = grad_d.get()
         grad = grad.reshape((B, 1, *XYZ))
         return grad
@@ -1119,8 +1178,9 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         obs_data = cp.asarray(obs_data)
         image_dataf = cp.reshape(image_data, (B, *XYZ))
         obs_dataf = cp.reshape(obs_data, (B * C, K))
-        data_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
-        smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        coil_img_d = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
+        if not self.smaps_cached:
+            smaps_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
         ksp_batched = cp.empty((T, K), dtype=self.cpx_dtype)
         grad = cp.zeros((B, *XYZ), dtype=self.cpx_dtype)
         inv_norm = 1.0 / self.norm_factor
@@ -1128,25 +1188,15 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         for i in range(B * C // T):
             idx_coils = self._coil_slice(i)
             if not self.smaps_cached:
-                smaps_batched.set(self.smaps[idx_coils].reshape((T, *XYZ)))
+                smaps_batched.set(self.smaps[idx_coils])
             else:
-                smaps_batched = self.smaps[idx_coils].reshape((T, *XYZ))
-            # A chunk's T coils share a single batch (see `_coil_slice`):
-            # a single fused broadcast-multiply kernel straight from the
-            # caller's image view, instead of gathering (and copying) a
-            # redundant T-way repeat of it via fancy indexing.
-            cp.multiply(image_dataf[(i * T) // C], smaps_batched, out=data_batched)
-            self._op(data_batched, ksp_batched)
-            ksp_batched *= inv_norm
-            ksp_batched -= obs_dataf[i * T : (i + 1) * T]
-
-            if self.uses_density:
-                ksp_batched *= self.density
-            self._adj_op(ksp_batched, data_batched)
-
-            self._accumulate_coil_combine(grad, i, data_batched, smaps_batched)
+                smaps_batched = self.smaps[idx_coils]
+            cp.multiply(image_dataf[(i * T) // C], smaps_batched, out=coil_img_d)
+            self._op(coil_img_d, ksp_batched)
+            self._residual(ksp_batched, obs_dataf[i * T : (i + 1) * T], inv_norm)
+            self._adj_op(ksp_batched, coil_img_d)
+            self._accumulate_coil_combine(grad, i, coil_img_d, smaps_batched)
         grad = grad.reshape((B, 1, *XYZ))
-        grad *= inv_norm
         return grad
 
     def _dc_calibless_host(self, image_data, obs_data):
@@ -1169,12 +1219,8 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             data_batched.set(image_dataf[i * T : (i + 1) * T])
             obs_batched.set(obs_dataf[i * T : (i + 1) * T])
             self._op(data_batched, ksp_batched)
-            ksp_batched *= inv_norm
-            ksp_batched -= obs_batched
-            if self.uses_density:
-                ksp_batched *= self.density
+            self._residual(ksp_batched, obs_batched, inv_norm)
             self._adj_op(ksp_batched, data_batched)
-            data_batched *= inv_norm
             grad[i * T : (i + 1) * T] = data_batched.get()
         grad = grad.reshape((B, C, *XYZ))
         return grad
@@ -1187,24 +1233,16 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         image_data = cp.asarray(image_data).reshape(B * C, *XYZ)
         obs_data = cp.asarray(obs_data).reshape(B * C, K)
 
-        data_batched = cp.empty((T, *XYZ), dtype=self.cpx_dtype)
         ksp_batched = cp.empty((T, K), dtype=self.cpx_dtype)
 
         grad = cp.empty((B * C, *XYZ), dtype=self.cpx_dtype)
         inv_norm = 1.0 / self.norm_factor
 
         for i in range(B * C // T):
-            cp.copyto(data_batched, image_data[i * T : (i + 1) * T])
-            self._op(data_batched, ksp_batched)
-            ksp_batched *= inv_norm
-            ksp_batched -= obs_data[i * T : (i + 1) * T]
-            if self.uses_density:
-                ksp_batched *= self.density
-            self._adj_op(ksp_batched, data_batched)
-            grad[i * T : (i + 1) * T] = data_batched
-        grad = grad.reshape((B, C, *XYZ))
-        grad *= inv_norm
-        return grad
+            self._op(image_data[i * T : (i + 1) * T], ksp_batched)
+            self._residual(ksp_batched, obs_data[i * T : (i + 1) * T], inv_norm)
+            self._adj_op(ksp_batched, grad[i * T : (i + 1) * T])
+        return grad.reshape((B, C, *XYZ))
 
     @property
     def eps(self):
@@ -1254,14 +1292,13 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         )
 
     def _make_plan_grad(self, **kwargs):
-        self.raw_op.grad_plan = Plan(
+        self.raw_op.grad_plan = _create_plan(
             2,
             self.shape,
             self.n_trans,
             self.raw_op.eps,
             dtype=DTYPE_R2C[str(self.samples.dtype)],
-            isign=1,
-            **kwargs,
+            **{**self.raw_op.plan_kwargs, **kwargs, "isign": 1},
         )
         self.raw_op._set_pts("grad", self._samples)
 

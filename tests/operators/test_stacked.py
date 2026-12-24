@@ -249,3 +249,75 @@ def test_stack_update_samples(stacked_class):
     image = image_from_op(expected)
     ksp = expected.op(image)
     npt.assert_allclose(updated.op(image), ksp, atol=1e-4 * np.abs(ksp).max())
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("smaps_interface", ["numpy", "cupy"])
+def test_stacked_smaps_cached(smaps_interface):
+    """Smaps kept on the GPU give the same results as smaps in host memory."""
+    samples, shape = CasesTrajectories().case_radial2D()
+    shape3d = (*shape, 14)
+    smaps = random_smaps(4, shape3d)
+    kwargs = dict(shape=shape3d, z_index=np.arange(14), n_coils=4, n_trans=2)
+    host = MRIStackedNUFFTGPU(samples, smaps=smaps, **kwargs)
+    cached = MRIStackedNUFFTGPU(
+        samples,
+        smaps=to_interface(smaps, smaps_interface),
+        smaps_cached=smaps_interface == "numpy",
+        **kwargs,
+    )
+    assert cached.smaps_cached and not host.smaps_cached
+    image, kspace = image_from_op(host), kspace_from_op(host)
+    npt.assert_allclose(cached.op(image), host.op(image), rtol=1e-5, atol=1e-6)
+    npt.assert_allclose(
+        cached.adj_op(kspace), host.adj_op(kspace), rtol=1e-5, atol=1e-6
+    )
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("n_trans", [1, 2, 3])
+@mark.parametrize("sense", [False, True], ids=["calibless", "sense"])
+@mark.parametrize(
+    "dim_z, z_index",
+    [(14, None), (13, None), (13, [9, 0, 4])],
+    ids=["even", "odd", "odd-masked"],
+)
+@parametrize_array_interface("numpy", "cupy")
+def test_stacked_gpu_matches_cpu(array_interface, dim_z, z_index, sense, n_trans):
+    """The GPU operator matches the generic one, also if chunks span two batches."""
+    samples, shape = CasesTrajectories().case_random2D()
+    shape3d = (*shape, dim_z)
+    kwargs = dict(
+        shape=shape3d,
+        z_index=z_index,
+        n_batchs=3,
+        n_coils=2,
+        smaps=random_smaps(2, shape3d) if sense else None,
+    )
+    ref = MRIStackedNUFFT(samples, backend="cufinufft", **kwargs)
+    stacked = MRIStackedNUFFTGPU(samples, n_trans=n_trans, **kwargs)
+    for func, data in (("op", image_from_op(ref)), ("adj_op", kspace_from_op(ref))):
+        result = getattr(stacked, func)(to_interface(data, array_interface))
+        # The generic operator has no coil axis in its SENSE adjoint.
+        npt.assert_allclose(
+            from_interface(result, array_interface),
+            getattr(ref, func)(data).reshape(result.shape),
+            rtol=1e-3,
+            atol=1e-4,
+        )
+
+
+@mark.backend("cufinufft")
+def test_stacked_gpu_z_index_in_place():
+    """The operator follows the changes of ``z_index``, also in place."""
+    samples, shape = CasesTrajectories().case_random2D()
+    kwargs = dict(shape=(*shape, 14), n_coils=1)
+    operator = MRIStackedNUFFTGPU(samples, z_index=np.array([0, 4, 9]), **kwargs)
+    image, kspace = image_from_op(operator), kspace_from_op(operator)
+    operator.op(image)
+    operator.z_index[:] = [2, 13, 5]
+    ref = MRIStackedNUFFTGPU(samples, z_index=np.array([2, 13, 5]), **kwargs)
+    npt.assert_allclose(operator.op(image), ref.op(image), rtol=1e-5, atol=1e-6)
+    npt.assert_allclose(
+        operator.adj_op(kspace), ref.adj_op(kspace), rtol=1e-5, atol=1e-6
+    )

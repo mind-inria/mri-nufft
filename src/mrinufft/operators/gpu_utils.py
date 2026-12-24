@@ -10,18 +10,76 @@ from mrinufft._array_compat import CUPY_AVAILABLE
 if CUPY_AVAILABLE:
     import cupy as cp
 
+    # The kernels below merge the steps between two transforms in a single pass over
+    # the memory, which bounds their speed. In particular the normalization comes
+    # for free when merged, and costs a pass on its own.
+
+    _coil_multiply_kernel = cp.ElementwiseKernel(
+        "T img, T smaps, float64 scale",
+        "T out",
+        "out = img * smaps * typename T::value_type(scale);",
+        "coil_multiply_kernel",
+    )
+
+    _residual_kernel = cp.ElementwiseKernel(
+        "T obs, float64 scale",
+        "T ksp",
+        """
+        typename T::value_type a = scale;
+        ksp = (ksp * a - obs) * a;
+        """,
+        "residual_kernel",
+    )
+
+    _weighted_residual_kernel = cp.ElementwiseKernel(
+        "T obs, W density, float64 scale",
+        "T ksp",
+        """
+        typename T::value_type a = scale;
+        ksp = (ksp * a - obs) * T(density) * a;
+        """,
+        "weighted_residual_kernel",
+    )
+
     _coil_combine_kernel = cp.ElementwiseKernel(
-        "raw T data, raw T smaps, int64 b, int32 n_t, int64 vol",
+        "raw T data, raw T smaps, int64 b, int32 n_t, int64 vol, float64 scale",
         "raw T img",
         """
         long long off = b * vol + i;
+        typename T::value_type a = scale;
         for (int t = 0; t < n_t; t++) {
             T d = data[t * vol + i];
             T s = smaps[t * vol + i];
-            img[off] += d * T(s.real(), -s.imag());
+            img[off] += d * T(a * s.real(), -a * s.imag());
         }
         """,
         "coil_combine_kernel",
+    )
+
+    # Between the (n_t, n_xy, n) FFT along the last axis and the (n_t * n_k, n_xy)
+    # planes sampled in it.
+    _gather_planes_kernel = cp.ElementwiseKernel(
+        "raw T data, raw int64 bins, raw T weights, int64 n_xy, int64 n_k, int64 n",
+        "T planes",
+        """
+        ptrdiff_t xy = i % n_xy;
+        ptrdiff_t k = (i / n_xy) % n_k;
+        ptrdiff_t t = (i / n_xy) / n_k;
+        planes = data[(t * n_xy + xy) * n + bins[k]] * weights[k];
+        """,
+        "gather_planes_kernel",
+    )
+
+    _scatter_planes_kernel = cp.ElementwiseKernel(
+        "raw T planes, raw int64 index, raw T weights, int64 n_xy, int64 n_k, int64 n",
+        "T data",
+        """
+        ptrdiff_t k = index[i % n];
+        ptrdiff_t xy = (i / n) % n_xy;
+        ptrdiff_t t = (i / n) / n_xy;
+        data = k < 0 ? T(0) : planes[(t * n_k + k) * n_xy + xy] * conj(weights[k]);
+        """,
+        "scatter_planes_kernel",
     )
 
 

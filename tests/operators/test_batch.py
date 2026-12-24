@@ -3,6 +3,8 @@
 Only finufft, cufinufft and gpunufft support batch computations.
 """
 
+import time
+
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -259,8 +261,8 @@ def test_pinv_solver(operator, kspace_data, optim):
 @parametrize_array_interface("numpy", "cupy")
 def test_interface_gram(operator, array_interface, image_data):
     """Test the Gram (toeplitz) interface of the operator."""
-    if getattr(operator, "n_trans", 1) >= 2:
-        pytest.skip("Gram operator not implemented for n_trans >= 2")
+    if operator.backend == "finufft" and operator.n_trans >= 2:
+        pytest.skip("Toeplitz kernel not implemented for n_trans >= 2")
 
     image_data_ = to_interface(image_data.copy(), array_interface)
 
@@ -322,3 +324,120 @@ def test_async_transfer_matches_sync(config):
     )
     npt.assert_equal(image, image_ref)
     npt.assert_equal(kspace, kspace_ref)
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("sense", [False, True], ids=["calibless", "sense"])
+@mark.parametrize("stacked", [False, True], ids=["cufinufft", "stacked-cufinufft"])
+@mark.parametrize("func", ["op", "adj_op"])
+def test_async_transfer_slow_output(monkeypatch, func, stacked, sense):
+    """The buffers of the outputs are not reused before they are copied to the host."""
+    import cupy as cp
+    from mrinufft.operators.interfaces.cufinufft import MRICufiNUFFT
+
+    class SlowStream(cp.cuda.Stream):
+        """Delay the copies, that wait for the end of the computation."""
+
+        def wait_event(self, event):
+            super().wait_event(event)
+            self.launch_host_func(lambda _: time.sleep(0.05), None)
+
+    monkeypatch.setattr(
+        MRICufiNUFFT,
+        "_get_async_streams",
+        lambda self: [cls(non_blocking=True) for cls in (cp.cuda.Stream, SlowStream)],
+    )
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    if stacked:
+        shape = (*shape, 4)
+    operator = get_operator("stacked-cufinufft" if stacked else "cufinufft")(
+        samples.astype(np.float32),
+        shape,
+        n_coils=5,
+        smaps=random_smaps(5, shape) if sense else None,
+        async_transfer=True,
+        **({"z_index": None} if stacked else {}),
+    )
+    data = image_from_op(operator) if func == "op" else kspace_from_op(operator)
+    result = getattr(operator, func)(data)
+    operator.async_transfer = False
+    npt.assert_allclose(result, getattr(operator, func)(data), rtol=1e-6, atol=1e-6)
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("stacked", [False, True], ids=["cufinufft", "stacked-cufinufft"])
+def test_smaps_update_pending_op(stacked):
+    """The memory of the smaps is not reused before their copies to the GPU."""
+    import cupy as cp
+
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    if stacked:
+        shape = (*shape, 4)
+    smaps, other = random_smaps(4, shape), random_smaps(4, shape)
+    operator = get_operator("stacked-cufinufft" if stacked else "cufinufft")(
+        samples.astype(np.float32),
+        shape,
+        n_coils=4,
+        smaps=smaps,
+        **({"z_index": None} if stacked else {}),
+    )
+    image = cp.asarray(image_from_op(operator))
+    expected = operator.op(image).get()
+    # The operator returns before the end of the transform.
+    cp.cuda.get_current_stream().launch_host_func(lambda _: time.sleep(0.1), None)
+    kspace = operator.op(image)
+    for new_smaps in (None, other, None, other):
+        operator.smaps = new_smaps
+    npt.assert_allclose(kspace.get(), expected, rtol=1e-6, atol=1e-6)
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("sense", [False, True], ids=["calibless", "sense"])
+def test_op_output_on_device(sense):
+    """The output on the GPU can be given with the shape of the k-space."""
+    import cupy as cp
+
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    operator = get_operator("cufinufft")(
+        samples.astype(np.float32),
+        shape,
+        n_coils=4,
+        smaps=random_smaps(4, shape) if sense else None,
+    )
+    image = cp.asarray(image_from_op(operator))
+    output = cp.empty(operator.ksp_full_shape, dtype=operator.cpx_dtype)
+    expected = operator.op(image)
+    operator.op(image, output)
+    npt.assert_allclose(output.reshape(expected.shape).get(), expected.get())
+
+
+@mark.backend("cufinufft")
+@mark.parametrize("pinned", [False, True], ids=["pageable", "pinned"])
+def test_async_transfer_shared_arrays(monkeypatch, pinned):
+    """Arrays page-locked by another operator, or by the user, are not a fallback."""
+    from mrinufft._array_compat import pin_memory
+    from mrinufft.operators.interfaces.cufinufft import MRICufiNUFFT
+
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    ops = [
+        get_operator("cufinufft")(
+            samples.astype(np.float32), shape, n_coils=4, async_transfer=True
+        )
+        for _ in range(2)
+    ]
+    image, kspace = image_from_op(ops[0]), kspace_from_op(ops[0])
+    if pinned:
+        image, kspace = pin_memory(image), pin_memory(kspace)
+
+    locked = []
+    host_register = MRICufiNUFFT._host_register
+
+    def spy(self, *args, **kwargs):
+        locked.append(host_register(self, *args, **kwargs))
+        return locked[-1]
+
+    monkeypatch.setattr(MRICufiNUFFT, "_host_register", spy)
+    results = [(op.op(image), op.adj_op(kspace)) for op in ops]
+    assert len(locked) == 8 and all(locked)
+    npt.assert_allclose(results[0][0], results[1][0], rtol=1e-6, atol=1e-6)
+    npt.assert_allclose(results[0][1], results[1][1], rtol=1e-6, atol=1e-6)
