@@ -333,6 +333,23 @@ def test_noncartesian_low_frequency_matches_ground_truth(
     )
 
 
+@pytest.mark.parametrize("shape", [(N, N), (N + 1, N)])
+def test_low_frequency_small_grid(radial_traj, ksp_data, shape):
+    """Reconstructing on a small grid gives the maps of the full grid."""
+    kwargs = dict(kspace_data=ksp_data, backend="finufft", threshold=0.12)
+    est = low_frequency(radial_traj, shape, **kwargs)
+
+    # A user-defined window has an unknown support: it uses the full grid.
+    def ellipse(samples):
+        return np.linalg.norm(samples, axis=1) <= 0.12
+
+    ref = low_frequency(radial_traj, shape, window_fun=ellipse, **kwargs)
+    assert est.shape == ref.shape == (N_COILS, *shape)
+    assert est.dtype == ref.dtype
+    mask = np.abs(_phantom(shape)) > 0
+    assert _abs_corr(est[:, mask], ref[:, mask]) > 0.9999
+
+
 def test_nufft_calibration_kspace(radial_traj, ksp_data, cartesian_kspace_2d):
     """The calibration region matches the Cartesian k-space, on a small grid."""
     calib_width = (8, 7)
