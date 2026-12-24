@@ -17,6 +17,8 @@ New features
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
+- :func:`~mrinufft.density.gdcf` computes density compensation weights from the
+  overlap between neighboring samples (:gh:`365`).
 
 Improvements
 ^^^^^^^^^^^^
