@@ -609,11 +609,13 @@ class FourierOperatorBase(ABC):
             - If a callable, it should take the samples and the shape as input.
             - If a dict, it should have a key 'name', to determine which method to use.
               other items will be used as kwargs.
-            - If an array, it should be of shape (Nsamples,) and will be used as is.
+            - If an array, it should be of shape (Nsamples,).
             - If `True`, the method `pipe` is chosen as default estimation method.
 
         Notes
         -----
+        The density is cast to the precision of the operator.
+
         The "pipe" method is only available for the following backends:
         `tensorflow`, `finufft`, `cufinufft`, `gpunufft`, `torchkbnufft-cpu`
         and `torchkbnufft-gpu`.
@@ -623,7 +625,7 @@ class FourierOperatorBase(ABC):
         method_: Callable[..., NDArray]
         match method:
             case arr if is_host_array(arr) or (CUPY_AVAILABLE and is_cuda_array(arr)):
-                self._density = arr  # ty: ignore[invalid-assignment]
+                self._density = auto_cast(arr, self.dtype)
                 return
             case None | False:
                 self._density = None
@@ -825,7 +827,7 @@ class FourierOperatorBase(ABC):
         elif len(new_density) != self.n_samples:
             raise ValueError("Density and samples should have the same length")
         else:
-            self._density = new_density
+            self._density = auto_cast(new_density, self.dtype)
 
     @property
     def dtype(self):

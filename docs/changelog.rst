@@ -38,6 +38,9 @@ Fixes
 - The CPU operators and the ``cartesian`` operator are freed as soon as they are
   deleted, and the methods of a copied operator no longer use the original one
   (:gh:`469`).
+- The density is cast to the precision of the operator. ``finufft`` and ``ducc0``
+  failed with single precision samples and a double precision density, as given by
+  ``voronoi``, ``cell_count`` and ``radial`` (:gh:`460`).
 
 1.7.0 (2026-12-03)
 ------------------

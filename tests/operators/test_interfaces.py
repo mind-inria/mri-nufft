@@ -192,6 +192,31 @@ def test_interfaces_autoadjoint(operator, native_interface):
     assert_adjoint(operator, native_interface)
 
 
+@pytest.mark.parametrize(
+    "backend", param_backends("finufft", "ducc0", "sigpy", "cufinufft", "gpunufft")
+)
+def test_density_precision(backend):
+    """The density has the precision of the operator, however it is given."""
+    samples, shape = CasesTrajectories().case_radial2D()
+    samples = samples.reshape(-1, len(shape)).astype(np.float32)
+    density = 0.5 + np.random.rand(len(samples))
+    operator = get_operator(backend)(samples, shape, density=density)
+    assert operator.density.dtype == np.float32
+    kspace = kspace_from_op(operator)
+    image = operator.adj_op(kspace)
+    assert image.dtype == np.complex64
+
+    operator.density = 2 * density
+    assert operator.density.dtype == np.float32
+    npt.assert_allclose(
+        operator.adj_op(kspace), 2 * image, atol=1e-5 * abs(image).max()
+    )
+
+    operator.compute_density(lambda samples, shape: density)
+    assert operator.density.dtype == np.float32
+    assert operator.adj_op(kspace).dtype == np.complex64
+
+
 def test_interface_lipschitz(operator):
     """Test the Lipschitz constant of the operator."""
     spec_rad = operator.get_lipschitz_cst(20)
