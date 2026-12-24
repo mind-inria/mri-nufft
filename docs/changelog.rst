@@ -36,6 +36,8 @@ Improvements
 - :func:`~mrinufft.extras.espirit` and :func:`~mrinufft.extras.pisco` reconstruct
   the calibration region on a grid of twice its width instead of the full image,
   which is faster and needs less memory (:gh:`461`).
+- :func:`~mrinufft.extras.low_frequency` does its reconstruction on a grid of the
+  resolution set by ``threshold``, then interpolates the maps (:gh:`462`).
 
 Fixes
 ^^^^^
