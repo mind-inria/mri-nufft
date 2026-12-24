@@ -13,10 +13,12 @@ from matplotlib.figure import FigureBase
 from numpy.typing import NDArray
 
 from .config import displayConfig
+from mrinufft.trajectories.spectrum import compute_gradient_spectrum
 from mrinufft.trajectories.utils import (
     Acquisition,
     compute_gradients_and_slew_rates,
     convert_trajectory_to_gradients,
+    normalize_frequency_bands,
 )
 
 
@@ -306,4 +308,102 @@ def display_gradients(
                 color=displayConfig.slewrate_point_color,
                 s=displayConfig.pointsize,
             )
+    return axes
+
+
+def display_gradient_spectrum(
+    trajectory: NDArray,
+    shot_ids: Sequence[int] = (0,),
+    figsize: float = 5,
+    subfigure: FigureBase | Sequence[Axes] | None = None,
+    acq: Acquisition | None = None,
+    bands: Sequence[tuple[float, float]] | None = None,
+    max_freq: float | None = None,
+    window: str | tuple = "boxcar",
+) -> Sequence[Axes] | NDArray:
+    """Display the amplitude spectrum of the gradients, and the forbidden bands.
+
+    Parameters
+    ----------
+    trajectory : NDArray
+        Normalized trajectory to display, with shape ``(n_shots, n_samples, dim)``.
+    shot_ids : Sequence[int], optional
+        Indices of the shots to display.
+        The default is `(0,)`.
+    figsize : float, optional
+        Size of the figure.
+    subfigure : plt.Figure, plt.SubFigure or Sequence[plt.Axes], optional
+        The figure, or the ``dim`` axes, where the spectrum should be displayed.
+        The default is `None`.
+    acq : Acquisition, optional
+        Acquisition configuration to use.
+        If `None`, the default acquisition is used.
+    bands : Sequence[tuple[float, float]], optional
+        Forbidden bands ``(low, high)`` in Hz, shaded on the figure.
+        If `None`, ``acq.hardware.forbidden_bands`` is used.
+    max_freq : float, optional
+        Largest frequency displayed, in Hz. If `None`, it is 3 kHz, or more to
+        show all the bands, and at most the Nyquist frequency.
+    window : str or tuple, optional
+        Window applied over time, see
+        :func:`mrinufft.trajectories.compute_gradient_spectrum`.
+        The default is `"boxcar"`.
+
+    Returns
+    -------
+    axes : plt.Axes
+        Axes of the figure, one per gradient axis.
+
+    See Also
+    --------
+    mrinufft.trajectories.compute_gradient_spectrum
+    mrinufft.trajectories.check_forbidden_bands
+    """
+    acq = acq or Acquisition.default
+    bands = normalize_frequency_bands(
+        acq.hardware.forbidden_bands if bands is None else bands
+    )
+
+    # Setup figure and labels
+    nb_axes = trajectory.shape[-1]
+    if subfigure is None:
+        subfigure = plt.figure(figsize=(figsize, figsize))
+    if isinstance(subfigure, FigureBase):
+        axes = subfigure.subplots(nb_axes, 1, sharex=True, sharey=True)
+    elif len(subfigure) == nb_axes:
+        axes = subfigure
+    else:
+        raise ValueError(
+            f"subfigure should be a figure or a sequence of {nb_axes} axes"
+        )
+
+    # Pad with zeros to get smooth curves
+    gradients, _ = convert_trajectory_to_gradients(trajectory[list(shot_ids)], acq)
+    freqs, spectrum = compute_gradient_spectrum(
+        gradients, acq, n_fft=8 * gradients.shape[1], window=window
+    )
+    if max_freq is None:
+        max_freq = max([3000.0, *(1.1 * high for _, high in bands)])
+        max_freq = min(max_freq, freqs[-1])
+
+    colors = displayConfig.get_colorlist()
+    for i, ax in enumerate(axes):
+        for j, shot_spectrum in enumerate(spectrum):
+            color = colors[j % displayConfig.nb_colors]
+            ax.plot(freqs, 1e3 * shot_spectrum[:, i], color=color)
+        for low, high in bands:
+            ax.axvspan(
+                low,
+                high,
+                alpha=displayConfig.alpha,
+                color=displayConfig.gradient_point_color,
+                linewidth=0,
+            )
+        ax.grid(True)
+        ax.set_xlim(0, max_freq)
+        ax.set_ylabel(
+            "G{} (mT/m)".format(["x", "y", "z"][i]),
+            fontsize=displayConfig.small_fontsize,
+        )
+    axes[-1].set_xlabel("Frequency (Hz)", fontsize=displayConfig.small_fontsize)
     return axes

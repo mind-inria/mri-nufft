@@ -155,6 +155,7 @@ from .sampling import (
     create_polynomial_density,
     sample_from_density,
 )
+from .spectrum import check_forbidden_bands, compute_gradient_spectrum
 from .utils import (
     KMAX,
     Acquisition,
@@ -198,7 +199,9 @@ __all__ += [
     "VDSpdf",
     "apply_girf",
     "spherical_harmonics",
+    "check_forbidden_bands",
     "check_hardware_constraints",
+    "compute_gradient_spectrum",
     "compute_gradients_and_slew_rates",
     "connect_gradient",
     "convert_gradients_to_slew_rates",
