@@ -1,10 +1,15 @@
 """Test the interfaces module."""
 
+import copy
+import gc
+import weakref
+
 import numpy as np
 import numpy.testing as npt
 import pytest
 from pytest import fixture
 from mrinufft import get_operator
+from mrinufft.operators.cartesian import MRICartesianOperator
 
 from helpers import (
     CasesTrajectories,
@@ -203,6 +208,37 @@ def test_interface_lipschitz(operator):
             img2_data - img_data
         )
     assert np.mean(L) < 1.1 * spec_rad
+
+
+@fixture(params=["numpy", "cartesian"])
+def wrapped_operator(request):
+    """Operator with a public API wrapped in an array conversion."""
+    samples, shape = CasesTrajectories().case_grid2D()
+    if request.param == "cartesian":
+        return lambda: MRICartesianOperator(np.ones(shape, dtype=bool), shape)
+    return lambda: get_operator("numpy")(samples, shape)
+
+
+def test_operator_released(wrapped_operator):
+    """An operator is freed with its last reference, without a garbage collection."""
+    gc.disable()
+    try:
+        operator = wrapped_operator()
+        ref = weakref.ref(operator)
+        del operator
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
+def test_operator_copy(wrapped_operator):
+    """The methods of a copied operator use the attributes of the copy."""
+    operator = wrapped_operator()
+    image = np.ones(operator.shape, dtype=np.complex64)
+    duplicate = copy.copy(operator)
+    duplicate.squeeze_dims = False
+    assert operator.op(image).ndim == 1
+    assert duplicate.op(image).ndim == 3
 
 
 def test_check_shape():

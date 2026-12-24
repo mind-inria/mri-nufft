@@ -35,6 +35,9 @@ Fixes
 - The ``"svd"`` off-resonance interpolators computed on the GPU, from a field map
   on the GPU, were wrong with the default number of interpolators (:gh:`455`).
 - The ``cartesian`` operator ignored its ``smaps`` (:gh:`459`).
+- The CPU operators and the ``cartesian`` operator are freed as soon as they are
+  deleted, and the methods of a copied operator no longer use the original one
+  (:gh:`469`).
 
 1.7.0 (2026-12-03)
 ------------------
