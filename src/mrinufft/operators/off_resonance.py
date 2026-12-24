@@ -232,6 +232,40 @@ class MRIFourierCorrected(FourierOperatorBase):
         return self._fourier_op.n_samples
 
     @property
+    def samples(self) -> Array:
+        """Sample locations of the underlying operator."""
+        return self._fourier_op.samples
+
+    @samples.setter
+    def samples(self, new_samples: Array) -> None:
+        self.update_samples(new_samples)
+
+    def update_samples(self, new_samples: Array, *, unsafe: bool = False) -> None:
+        """Update the sample locations of the underlying operator.
+
+        The interpolators depend on the readout time and the field map only, so
+        they are kept: the readout and the number of samples must be the same,
+        e.g. for the frames of a dynamic acquisition sampled on different
+        trajectories.
+        """
+        if (n_samples := len(new_samples)) != self.n_samples:
+            raise ValueError(
+                f"The number of samples cannot change ({self.n_samples} to "
+                f"{n_samples}): the interpolators are fit to the readout."
+            )
+        self._fourier_op.update_samples(new_samples, unsafe=unsafe)
+
+    @property
+    def _grad_wrt_traj(self) -> bool:
+        # The trajectory-gradient plan belongs to the wrapped operator, which
+        # refreshes it in update_samples only if its own flag is set.
+        return self._fourier_op._grad_wrt_traj
+
+    @_grad_wrt_traj.setter
+    def _grad_wrt_traj(self, value: bool) -> None:
+        self._fourier_op._grad_wrt_traj = value
+
+    @property
     def density(self) -> NDArray | None:
         """Density compensation of the underlying operator."""
         return self._fourier_op.density

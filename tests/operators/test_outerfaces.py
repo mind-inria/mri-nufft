@@ -135,6 +135,7 @@ def test_deepinv(nufft, viewed_as_real):
 
     physics = nufft.make_deepinv_phy(viewed_as_real=viewed_as_real)
     assert isinstance(physics, DeepInvPhyNufft)
+    assert physics.nufft_op is nufft  # attributes of the operator are delegated
 
     x = torch.from_numpy(image_from_op(nufft))
     y = torch.from_numpy(kspace_from_op(nufft))
@@ -149,3 +150,25 @@ def test_deepinv(nufft, viewed_as_real):
     torch.testing.assert_close(physics.A_dagger(y), expected[2])
     physics.A(x).abs().square().sum().backward()
     assert x.grad is not None
+
+
+@mark.skipif(not DEEPINV_AVAILABLE, reason="deepinv not available")
+@mark.parametrize("wrt_traj", [False, True])
+def test_deepinv_update_samples(wrt_traj):
+    """DeepInv's update forwards the samples to the wrapped operator."""
+    samples, shape = CasesTrajectories().case_random2D()
+    new_samples, _ = CasesTrajectories().case_random2D(seed=1)
+
+    def nufft(samples):
+        return get_operator("finufft")(
+            samples.astype(np.float32), shape, squeeze_dims=False
+        )
+
+    physics = nufft(samples).make_deepinv_phy(wrt_traj=wrt_traj)
+    physics.update(samples=torch.from_numpy(new_samples.astype(np.float32)))
+    assert "samples" not in vars(physics)
+    expected = nufft(new_samples)
+    x = image_from_op(expected)
+    torch.testing.assert_close(
+        physics.A(torch.from_numpy(x)).detach(), torch.from_numpy(expected.op(x))
+    )

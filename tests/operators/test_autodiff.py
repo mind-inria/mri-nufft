@@ -4,7 +4,7 @@ import numpy as np
 from numpy.testing import assert_allclose
 from mrinufft.operators.interfaces.nudft_numpy import get_fourier_matrix
 from mrinufft._array_compat import _array_to_torch
-from pytest import fixture
+from pytest import fixture, mark
 from mrinufft.operators import get_operator, MRIFourierCorrected
 
 from helpers import (
@@ -373,3 +373,38 @@ def test_forward_and_grad(operator, interface):
             grad_nufft_field.cpu().numpy(),
             atol=5e-1,
         )
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft"))
+@parametrize_array_interface("torch-cpu")
+@mark.parametrize("shape", [(15, 16), (9, 8, 7)])
+@mark.parametrize("adjoint", [False, True])
+def test_trajectory_gradient_odd_size(backend, array_interface, shape, adjoint):
+    """The trajectory gradient is exact for odd image sizes."""
+    rng = np.random.default_rng(0)
+    samples = rng.uniform(-np.pi, np.pi, (100, len(shape))).astype(np.float32)
+    operator = get_operator(backend, wrt_data=False, wrt_traj=True)(
+        samples, shape, squeeze_dims=False
+    )
+    operator.samples = torch.tensor(samples, requires_grad=True)
+    image = torch.randn(1, 1, *shape, dtype=torch.complex64)
+    kspace = torch.randn(1, 1, len(samples), dtype=torch.complex64)
+
+    # `get_fourier_matrix` is half a voxel off for the odd sizes.
+    axes = [torch.arange(size) - size // 2 for size in shape]
+    positions = torch.stack(torch.meshgrid(*axes, indexing="ij")).reshape(
+        len(shape), -1
+    )
+    phase = operator.samples @ positions.to(torch.float32)
+    ndft = torch.exp(-1j * phase) * operator.inv_norm_factor
+    if adjoint:
+        result = torch.vdot(image.ravel(), operator.adj_op(kspace).ravel())
+        expected = torch.vdot(image.ravel(), ndft.mH @ kspace.ravel())
+    else:
+        result = torch.vdot(kspace.ravel(), operator.op(image).ravel())
+        expected = torch.vdot(kspace.ravel(), ndft @ image.ravel())
+    grad, expected_grad = (
+        torch.autograd.grad(loss.real, operator.samples)[0]
+        for loss in (result, expected)
+    )
+    assert_allclose(grad, expected_grad, atol=1e-3 * abs(expected_grad).max())

@@ -38,8 +38,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: Extra interpolators kept past the time-bandwidth product when ``L=-1``.
-_SVD_MARGIN = 2
+#: Extra interpolators kept past the time-bandwidth product when ``L=-1``. The
+#: singular values fall exponentially from there: 8 are enough for a B0 map, and the
+#: others for the voxels that a strong R2* attenuates during the readout.
+_SVD_MARGIN = 12
 #: Largest change of ``exp(Delta t)`` caused by binning the field map with
 #: ``n_bins=-1``.
 _BIN_TOL = 0.05
@@ -583,11 +585,10 @@ def compute_svd_coefficients(
     # Compute B with a Singular Value Decomposition
     E = xp.exp(xp.outer(readout_time, w_k))
     Ew = xp.sqrt(h_k) * E
-    # Keep enough components beyond the time-bandwidth knee for accurate
-    # pointwise reconstruction of the exponential matrix.
-    auto_L = max(
-        1, int(np.ceil(_time_bandwidth(w_k, readout_time) * np.pi**2)) + _SVD_MARGIN
-    )
+    # The rank of E is about its time-bandwidth product P. For a small P, it is
+    # reached before the margin.
+    P = _time_bandwidth(w_k, readout_time)
+    auto_L = int(np.ceil(min(P * np.pi**2 + 2, P + _SVD_MARGIN)))
     if L == -1:
         L = auto_L
     L = min(L, min(Ew.shape))

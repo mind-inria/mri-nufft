@@ -350,7 +350,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         if not unsafe:
             self._samples = cp.array(
                 proper_trajectory(new_samples, normalize="pi"), copy=None
-            ).astype(np.float32, order="F", copy=False)
+            ).astype(self.dtype, order="F", copy=False)
         else:
             self._samples = new_samples
         for typ in [1, 2, "grad"]:
@@ -365,7 +365,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         if new_density is None:
             self._density = None
             return
-        self._density = cp.array(new_density, copy=None)
+        self._density = cp.array(new_density, dtype=self.dtype, copy=None)
 
     @with_numpy_cupy
     @nvtx_mark()

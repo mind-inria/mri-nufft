@@ -609,11 +609,13 @@ class FourierOperatorBase(ABC):
             - If a callable, it should take the samples and the shape as input.
             - If a dict, it should have a key 'name', to determine which method to use.
               other items will be used as kwargs.
-            - If an array, it should be of shape (Nsamples,) and will be used as is.
+            - If an array, it should be of shape (Nsamples,).
             - If `True`, the method `pipe` is chosen as default estimation method.
 
         Notes
         -----
+        The density is cast to the precision of the operator.
+
         The "pipe" method is only available for the following backends:
         `tensorflow`, `finufft`, `cufinufft`, `gpunufft`, `torchkbnufft-cpu`
         and `torchkbnufft-gpu`.
@@ -623,7 +625,7 @@ class FourierOperatorBase(ABC):
         method_: Callable[..., NDArray]
         match method:
             case arr if is_host_array(arr) or (CUPY_AVAILABLE and is_cuda_array(arr)):
-                self._density = arr  # ty: ignore[invalid-assignment]
+                self._density = auto_cast(arr, self.dtype)
                 return
             case None | False:
                 self._density = None
@@ -825,7 +827,7 @@ class FourierOperatorBase(ABC):
         elif len(new_density) != self.n_samples:
             raise ValueError("Density and samples should have the same length")
         else:
-            self._density = new_density
+            self._density = auto_cast(new_density, self.dtype)
 
     @property
     def dtype(self):
@@ -1026,14 +1028,14 @@ class FourierOperatorSimple(FourierOperatorBase):
         T, B, C = self.n_trans, self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
         dataf = data.reshape((B, *XYZ))
+        xp = get_array_module(data)
         if ksp is None:
-            xp = get_array_module(data)
             ksp = xp.empty((B * C, K), dtype=self.cpx_dtype)
         chunks = self._bc_chunks
         for i in range(B * C // T):
             idx_coils = chunks[i] % C
             idx_batch = chunks[i] // C
-            coil_img = self.smaps[idx_coils].reshape((T, *XYZ))
+            coil_img = xp.asarray(self.smaps[idx_coils]).reshape((T, *XYZ))
             coil_img *= dataf[idx_batch]
             self._op(coil_img, ksp[i * T : (i + 1) * T])
         ksp = ksp.reshape((B, C, K))
@@ -1093,7 +1095,7 @@ class FourierOperatorSimple(FourierOperatorBase):
             idx_coils = chunks[i] % C
             idx_batch = chunks[i] // C
             self._adj_op(coeffs_flat[i * T : (i + 1) * T], img_batched)
-            img_batched *= self.smaps[idx_coils].conj()
+            img_batched *= xp.asarray(self.smaps[idx_coils].conj())
             for t, b in enumerate(idx_batch):
                 img[b] += img_batched[t]
         img = img.reshape((B, 1, *XYZ))
@@ -1155,13 +1157,13 @@ class FourierOperatorSimple(FourierOperatorBase):
         for i in range(B * C // T):
             idx_coils = chunks[i] % C
             idx_batch = chunks[i] // C
-            coil_img = self.smaps[idx_coils].reshape((T, *XYZ))
+            coil_img = xp.asarray(self.smaps[idx_coils]).reshape((T, *XYZ))
             coil_img *= dataf[idx_batch]
             self._op(coil_img, coil_ksp)
             coil_ksp *= inv_norm
             coil_ksp -= obs_dataf[i * T : (i + 1) * T]
             self._adj_op(coil_ksp, coil_img)
-            coil_img *= self.smaps[idx_coils].conj()
+            coil_img *= xp.asarray(self.smaps[idx_coils].conj())
             for t, b in enumerate(idx_batch):
                 grad[b] += coil_img[t]
         grad *= inv_norm
@@ -1191,14 +1193,15 @@ class FourierOperatorSimple(FourierOperatorBase):
 class FourierOperatorCPU(FourierOperatorSimple):
     """CPU implementation of the Fourier Operator.
 
-    This ensure that
+    This ensures that the backend only gets numpy arrays, whatever array module the
+    data comes from.
     """
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.op = with_numpy(self.op)
-        self.adj_op = with_numpy(self.adj_op)
-        self.data_consistency = with_numpy(self.data_consistency)
+    # Wrapped on the class: a wrapped bound method stored on the instance would be a
+    # reference cycle, and keep the operator in memory until the next collection.
+    op = with_numpy(FourierOperatorSimple.op)
+    adj_op = with_numpy(FourierOperatorSimple.adj_op)
+    data_consistency = with_numpy(FourierOperatorSimple.data_consistency)
 
 
 def power_method(
