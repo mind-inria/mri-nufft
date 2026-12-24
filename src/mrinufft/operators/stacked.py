@@ -22,6 +22,7 @@ from mrinufft.operators.base import (
     with_numpy_cupy,
     power_method,
 )
+from mrinufft.operators.toeplitz import _get_fftns
 
 from typing import Literal
 from numpy.typing import NDArray
@@ -175,19 +176,33 @@ class MRIStackedNUFFT(FourierOperatorBase):
     def _fftz(data):
         """Apply FFT on z-axis."""
         xp = get_array_module(data)
-        # sqrt(2) required for normalization
-        return xp.fft.fftshift(
-            xp.fft.fft(xp.fft.ifftshift(data, axes=-1), axis=-1, norm="ortho"), axes=-1
-        ) / np.sqrt(2)
+        fftn, _, _ = _get_fftns(xp)
+        ksp = xp.fft.ifftshift(data, axes=-1)
+        ksp = fftn(ksp, axes=(-1,), norm="ortho", overwrite_x=True)
+        ksp /= np.sqrt(2)  # required for normalization
+        return xp.fft.fftshift(ksp, axes=-1)
 
     @staticmethod
     def _ifftz(data):
         """Apply IFFT on z-axis."""
-        # sqrt(2) required for normalization
         xp = get_array_module(data)
-        return xp.fft.fftshift(
-            xp.fft.ifft(xp.fft.ifftshift(data, axes=-1), axis=-1, norm="ortho"), axes=-1
-        ) / np.sqrt(2)
+        _, ifftn, _ = _get_fftns(xp)
+        img = xp.fft.ifftshift(data, axes=-1)
+        img = ifftn(img, axes=(-1,), norm="ortho", overwrite_x=True)
+        img /= np.sqrt(2)  # required for normalization
+        return xp.fft.fftshift(img, axes=-1)
+
+    def _image_to_planes(self, image):
+        """Return the sampled planes ``(len(z_index), *shape[:2])`` of an image."""
+        xp = get_array_module(image)
+        return xp.moveaxis(self._fftz(image)[..., self.z_index], -1, 0)
+
+    def _planes_to_image(self, planes):
+        """Return the image of the sampled planes ``(len(z_index), *shape[:2])``."""
+        xp = get_array_module(planes)
+        imgz = xp.zeros(self.shape, dtype=self.cpx_dtype)
+        imgz[..., self.z_index] = xp.moveaxis(planes, 0, -1)
+        return self._ifftz(imgz)
 
     @with_numpy_cupy
     def op(self, data, ksp=None):
@@ -208,14 +223,11 @@ class MRIStackedNUFFT(FourierOperatorBase):
             ksp = xp.empty((B, C, NZ, NS), dtype=self.cpx_dtype)
         ksp = ksp.reshape((B, C * NZ, NS))
         data_ = data.reshape(B, *XYZ)
+        planes = xp.empty((C, NZ, *XYZ[:2]), dtype=self.cpx_dtype)
         for b in range(B):
-            data_c = data_[b] * self.smaps
-            data_c = self._fftz(data_c)
-            data_c = data_c.reshape(C, *XYZ)
-            tmp = xp.ascontiguousarray(data_c[..., self.z_index])
-            tmp = xp.moveaxis(tmp, -1, 1)
-            tmp = tmp.reshape(C * NZ, *XYZ[:2])
-            ksp[b, ...] = self.operator.op(xp.ascontiguousarray(tmp))
+            for c in range(C):
+                planes[c] = self._image_to_planes(data_[b] * self.smaps[c])
+            ksp[b, ...] = self.operator.op(planes.reshape(C * NZ, *XYZ[:2]))
         ksp = ksp.reshape((B, C, NZ * NS))
         return ksp
 
@@ -227,13 +239,11 @@ class MRIStackedNUFFT(FourierOperatorBase):
             ksp = xp.empty((B, C, NZ, NS), dtype=self.cpx_dtype)
         ksp = ksp.reshape((B, C * NZ, NS))
         data_ = data.reshape(B, C, *XYZ)
-        ksp_z = self._fftz(data_)
-        ksp_z = ksp_z.reshape((B, C, *XYZ))
+        planes = xp.empty((C, NZ, *XYZ[:2]), dtype=self.cpx_dtype)
         for b in range(B):
-            tmp = ksp_z[b][..., self.z_index]
-            tmp = xp.moveaxis(tmp, -1, 1)
-            tmp = tmp.reshape(C * NZ, *XYZ[:2])
-            ksp[b, ...] = self.operator.op(xp.ascontiguousarray(tmp))
+            for c in range(C):
+                planes[c] = self._image_to_planes(data_[b, c])
+            ksp[b, ...] = self.operator.op(planes.reshape(C * NZ, *XYZ[:2]))
         ksp = ksp.reshape((B, C, NZ * NS))
         return ksp
 
@@ -262,20 +272,15 @@ class MRIStackedNUFFT(FourierOperatorBase):
         NS, NZ = len(self._samples2d), len(self.z_index)
 
         xp = get_array_module(coeffs)
-        imgz = xp.zeros((B, C, *XYZ), dtype=self.cpx_dtype)
         coeffs_ = coeffs.reshape((B, C * NZ, NS))
-        for b in range(B):
-            tmp = xp.ascontiguousarray(coeffs_[b, ...])
-            tmp_adj = self.operator.adj_op(tmp)
-            # move the z axis back
-            tmp_adj = tmp_adj.reshape(C, NZ, *XYZ[:2])
-            tmp_adj = xp.moveaxis(tmp_adj, 1, -1)
-            imgz[b][..., self.z_index] = tmp_adj
-        imgc = self._ifftz(imgz)
         if img is None:
             img = xp.empty((B, *XYZ), dtype=self.cpx_dtype)
         for b in range(B):
-            img[b] = xp.sum(imgc[b] * self.smaps.conj(), axis=0)
+            planes = self.operator.adj_op(xp.ascontiguousarray(coeffs_[b]))
+            planes = planes.reshape(C, NZ, *XYZ[:2])
+            img[b] = 0
+            for c in range(C):
+                img[b] += self._planes_to_image(planes[c]) * self.smaps[c].conj()
         return img
 
     def _adj_op_calibless(self, coeffs, img):
@@ -283,18 +288,14 @@ class MRIStackedNUFFT(FourierOperatorBase):
         NS, NZ = len(self._samples2d), len(self.z_index)
 
         xp = get_array_module(coeffs)
-        imgz = xp.zeros((B, C, *XYZ), dtype=self.cpx_dtype)
         coeffs_ = coeffs.reshape((B, C * NZ, NS))
+        images = xp.empty((B, C, *XYZ), dtype=self.cpx_dtype)
         for b in range(B):
-            t = xp.ascontiguousarray(coeffs_[b, ...])
-            adj = self.operator.adj_op(t)
-            # move the z axis back
-            adj = adj.reshape(C, NZ, *XYZ[:2])
-            adj = xp.moveaxis(adj, 1, -1)
-            imgz[b][..., self.z_index] = xp.ascontiguousarray(adj)
-        imgz = xp.reshape(imgz, (B, C, *XYZ))
-        img = self._ifftz(imgz)
-        return img
+            planes = self.operator.adj_op(xp.ascontiguousarray(coeffs_[b]))
+            planes = planes.reshape(C, NZ, *XYZ[:2])
+            for c in range(C):
+                images[b, c] = self._planes_to_image(planes[c])
+        return images
 
     @with_numpy_cupy
     def _adj_op(self, coeffs, img):
@@ -358,8 +359,24 @@ class MRIStackedNUFFT(FourierOperatorBase):
     @samples.setter
     def samples(self, samples):
         """Set samples."""
-        self._samples2d, self.z_index = self._init_samples(samples, "auto", self.shape)
-        self.operator.samples = self._samples2d
+        self.update_samples(samples)
+
+    def update_samples(self, new_samples: Array, *, unsafe: bool = False):
+        """Update the samples of the stacked operator.
+
+        Parameters
+        ----------
+        new_samples: Array
+            3D sample locations, from which the 2D samples and the z index are
+            recomputed.
+        unsafe: bool, default False
+            Ignored: the 2D samples extracted from the 3D ones are always
+            checked by the 2D operator.
+        """
+        self._samples2d, self.z_index = self._init_samples(
+            new_samples, "auto", self.shape
+        )
+        self.operator.update_samples(self._samples2d)
 
     def __getattr__(self, name: str):
         """Delegate to backend operator."""

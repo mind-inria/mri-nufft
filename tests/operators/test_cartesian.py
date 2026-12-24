@@ -1,17 +1,20 @@
 """Dedicated tests for Cartesian operator."""
 
 import numpy as np
-from pytest import fixture
+from pytest import fixture, mark
 from mrinufft import get_operator
 
 from helpers import (
     assert_adjoint,
+    assert_allclose,
     assert_almost_allclose,
     case_id,
     cases_of,
     image_from_op,
     kspace_from_op,
     parametrize_array_interface,
+    random_smaps,
+    to_interface,
 )
 
 
@@ -87,3 +90,32 @@ def test_cartesian_data_consistency(operator, ref_operator):
         ref_operator.data_consistency(image, kspace),
     ):
         assert_almost_allclose(grad, expected, atol=1e-4, rtol=1e-4, mismatch=5)
+        
+
+@parametrize_array_interface()
+@mark.parametrize("n_trans", [1, 4])
+def test_cartesian_smaps(array_interface, n_trans):
+    """Test that the sensitivity maps are applied."""
+    mask, shape = CasesCartesian().case_random_lines2D()
+    smaps = random_smaps(4, shape)
+    sense = get_operator("cartesian")(
+        mask, shape, n_coils=4, n_trans=n_trans, smaps=smaps
+    )
+    per_coil = get_operator("cartesian")(mask, shape, n_coils=4)
+
+    assert_adjoint(sense, array_interface)
+    image = image_from_op(sense).reshape(shape)
+    ksp = sense.op(to_interface(image, array_interface))
+    expected = per_coil.op(image * smaps)
+    assert_allclose(ksp, expected, atol=1e-5, rtol=1e-5, interface=array_interface)
+    grad = sense.data_consistency(to_interface(image, array_interface), 0 * ksp)
+    expected = np.sum(smaps.conj() * per_coil.adj_op(expected), axis=0)
+    assert_allclose(grad, expected, atol=1e-5, rtol=1e-4, interface=array_interface)
+
+
+def test_cartesian_n_samples():
+    """Test the number of samples."""
+    mask, shape = CasesCartesian().case_random_lines2D(N=64, n_lines=10)
+    n_samples = get_operator("cartesian")(mask, shape).n_samples
+    assert isinstance(n_samples, int)
+    assert n_samples == 640
