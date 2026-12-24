@@ -18,23 +18,28 @@ def _backward_op_data(
     return nufft.adj_op(dy)
 
 
+def _voxel_positions(nufft: FourierOperatorBase, image: Tensor) -> list[Tensor]:
+    """Position of the voxels along each axis, broadcastable to the image."""
+    factor = 2 * np.pi if nufft.backend == "gpunufft" else 1
+    return [
+        ((torch.arange(size) - size // 2) * factor)
+        .to(device=image.device, dtype=image.real.dtype)
+        .reshape(-1, *(1,) * (nufft.ndim - 1 - axis))
+        for axis, size in enumerate(nufft.shape)
+    ]
+
+
 def _backward_op_samples(
     nufft: FourierOperatorBase, x: Tensor, dy: Tensor
 ) -> None | Tensor:
     if not nufft._grad_wrt_traj:
         return None
-    factor = 1
-    if nufft.backend in ["gpunufft"]:
-        factor *= np.pi * 2
-    r = [torch.linspace(-s / 2, s / 2 - 1, s) * factor for s in nufft.shape]
-    grid_r = torch.meshgrid(*r, indexing="ij")
-    grid_r = torch.stack(grid_r, dim=0).type_as(x)
     # Accumulate one k-space axis at a time instead of cat-ing all ndim
     # transforms and summing: this keeps a single (B, C, K) transform live
-    # rather than ndim of them, and a single image-domain temporary x*grid_r[i].
+    # rather than ndim of them, and a single image-domain temporary x * r.
     rows = [
-        torch.sum(-1j * torch.conj(dy) * nufft.op(x * grid_r[i]), dim=(0, 1))
-        for i in range(grid_r.size(0))
+        torch.sum(-1j * torch.conj(dy) * nufft.op(x * r), dim=(0, 1))
+        for r in _voxel_positions(nufft, x)
     ]
     grad_traj = torch.stack(rows, dim=0).transpose(0, 1).to(NP2TORCH[nufft.dtype])
     return grad_traj
@@ -72,16 +77,12 @@ def _backward_adj_samples(nufft, y: Tensor, dx: Tensor) -> None | Tensor:
         return None
 
     with nufft.grad_traj_plan():
-        factor = 2 * np.pi if nufft.backend == "gpunufft" else 1
-        r = [torch.linspace(-s / 2, s / 2 - 1, s) * factor for s in nufft.shape]
-        grid_r = torch.meshgrid(*r, indexing="ij")
-        grid_r = torch.stack(grid_r, dim=0).type_as(dx)
         # Accumulate one k-space axis at a time (sum over n_coil and n_batchs
         # dimensions) rather than cat-ing all ndim transforms: keeps a single
         # (B, C, K) transform and image-domain temporary live at once.
         rows = [
-            torch.sum(1j * y * nufft.op(torch.conj(dx) * grid_r[i]), dim=(0, 1))
-            for i in range(grid_r.size(0))
+            torch.sum(1j * y * nufft.op(torch.conj(dx) * r), dim=(0, 1))
+            for r in _voxel_positions(nufft, dx)
         ]
         grad_traj = torch.stack(rows, dim=0).transpose(0, 1).to(NP2TORCH[nufft.dtype])
     return grad_traj

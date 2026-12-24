@@ -31,6 +31,8 @@ Improvements
 - On the CPU, the FFTs of the Toeplitz Gram operator and of the ``stacked`` backend
   use several threads: ``OMP_NUM_THREADS``, or all the available cores. The
   ``stacked`` backend also needs less memory (:gh:`466`).
+- The gradient with respect to the trajectory needs less memory: it does not store the
+  position of every voxel anymore (:gh:`467`).
 
 Fixes
 ^^^^^
@@ -48,6 +50,8 @@ Fixes
   ``voronoi``, ``cell_count`` and ``radial`` (:gh:`460`).
 - ``adj_op`` of the ``stacked`` backend without smaps returned double precision images
   for single precision data (:gh:`466`).
+- The gradient with respect to the trajectory was computed half a voxel off along the
+  dimensions of odd size (:gh:`467`).
 
 1.7.0 (2026-12-03)
 ------------------
