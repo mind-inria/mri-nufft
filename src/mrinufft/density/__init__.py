@@ -9,13 +9,14 @@
     .. autoregistry:: density
 """
 
-from .geometry_based import cell_count, radial, voronoi
+from .geometry_based import cell_count, gdcf, radial, voronoi
 from .nufft_based import pipe
 from .utils import flat_traj, get_density, register_density
 
 __all__ = [
     "cell_count",
     "flat_traj",
+    "gdcf",
     "get_density",
     "pipe",
     "radial",

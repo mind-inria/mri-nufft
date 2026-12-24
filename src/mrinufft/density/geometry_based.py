@@ -4,7 +4,7 @@ import itertools
 import logging
 
 import numpy as np
-from scipy.spatial import Voronoi
+from scipy.spatial import KDTree, Voronoi
 
 from .utils import flat_traj, _normalize_weights, register_density
 
@@ -212,3 +212,73 @@ def cell_count(traj, shape, osf=1.0):
         np.ravel_multi_index(cells, grid), return_inverse=True, return_counts=True
     )
     return _normalize_weights(counts[inverse].astype(float))
+
+
+@register_density
+@flat_traj
+def gdcf(traj, shape, max_pairs=5_000_000):
+    r"""
+    Compute the weights from the overlap of each sample with its neighbors.
+
+    The weight of a sample is the inverse of the sum of its overlaps with all the
+    samples, itself included. The overlap decreases linearly with the distance, and is
+    zero from the Nyquist distance :math:`\Delta k = 1 / FOV`:
+
+    .. math::
+
+        w_i = \left( \sum_j \max\left(0, 1 - \frac{\| k_i - k_j \|}{\Delta k}
+        \right) \right)^{-1}
+
+    Parameters
+    ----------
+    traj: array_like
+        array of shape (M, 2) or (M, 3) containing the coordinates of the points.
+    shape: tuple
+        shape of the image. It gives the Nyquist distance of each axis.
+    max_pairs: int
+        Number of pairs of neighbors processed at once, to bound the memory use.
+
+    Returns
+    -------
+    weights: array_like
+        array of shape (M,) containing the density compensation weights.
+
+    Notes
+    -----
+    The overlap was introduced for 2D radial trajectories [1]_, with the arc distance
+    between samples of the same radius. It is applied here to any trajectory with the
+    Euclidean distance. The method of [2]_ also corrects for the gridding kernel: this
+    is not implemented.
+
+    References
+    ----------
+    .. [1] Hong K. et al., "Accelerating compressed sensing reconstruction of
+       subsampled radial k-space data using geometrically-derived density
+       compensation", Phys. Med. Biol. 66, 2021.
+       https://doi.org/10.1088/1361-6560/ac2c9d
+    .. [2] Aboyewa O., Kim D., Hong K., "Geometrically-derived density compensation
+       function for gridding reconstruction of 2D and 3D non-Cartesian MRI data",
+       Magn. Reson. Imaging 130, 2026. https://doi.org/10.1016/j.mri.2026.110674
+    """
+    # In units of the Nyquist distance. Repeated samples, such as the center of k-space,
+    # are processed once.
+    points, inverse, counts = np.unique(
+        traj * np.asarray(shape), axis=0, return_inverse=True, return_counts=True
+    )
+    tree = KDTree(points)
+    n_pairs = np.cumsum(tree.query_ball_point(points, 1.0, return_length=True))
+
+    overlap = np.empty(len(points))
+    start = 0
+    while start < len(points):
+        done = n_pairs[start - 1] if start > 0 else 0
+        stop = np.searchsorted(n_pairs, done + max_pairs, side="right")
+        stop = max(start + 1, stop)
+        pairs = KDTree(points[start:stop]).sparse_distance_matrix(
+            tree, 1.0, output_type="ndarray"
+        )
+        overlap[start:stop] = np.bincount(
+            pairs["i"], (1 - pairs["v"]) * counts[pairs["j"]], minlength=stop - start
+        )
+        start = stop
+    return _normalize_weights(overlap[inverse.ravel()])

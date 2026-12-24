@@ -12,7 +12,8 @@ from helpers import (
     cases_of,
     param_backends,
 )
-from mrinufft.density import cell_count, pipe, radial, voronoi
+from mrinufft import get_operator
+from mrinufft.density import cell_count, gdcf, pipe, radial, voronoi
 from mrinufft.density.utils import _normalize_weights
 from mrinufft._utils import proper_trajectory
 from mrinufft.trajectories import (
@@ -126,6 +127,57 @@ def test_voronoi_radial3D_dense():
     assert np.all(w_vor > 0)
     assert abs(np.median(rel)) < 5e-3
     assert np.percentile(np.abs(rel), 95) < 3e-2
+
+
+def slow_gdcf(traj, shape):
+    """Compute the overlap of every pair of samples."""
+    points = proper_trajectory(traj, normalize="unit") * np.asarray(shape)
+    distance = np.linalg.norm(points[:, None] - points[None], axis=-1)
+    weights = 1 / np.sum(np.maximum(0, 1 - distance), axis=1)
+    return weights / np.sum(weights)
+
+
+@mark.parametrize("max_pairs", [1, 1000, 5_000_000])
+@mark.parametrize("shape", [(16, 16), (12, 20), (8, 6, 10)])
+def test_gdcf(shape, max_pairs):
+    """Test the overlap weights against all the pairs, with repeated samples."""
+    rng = np.random.default_rng(0)
+    traj = rng.uniform(-0.5, 0.5, (500, len(shape)))
+    traj = np.concatenate([traj, traj[:50], traj[:20]])
+    weights = gdcf(traj, shape, max_pairs=max_pairs)
+    npt.assert_allclose(weights, slow_gdcf(traj, shape), rtol=1e-6)
+
+
+def test_gdcf_cartesian():
+    """The samples of a Cartesian grid do not overlap, unless they are repeated."""
+    shape = (8, 10)
+    grid = np.stack(np.meshgrid(*map(np.arange, shape), indexing="ij"), axis=-1)
+    traj = grid.reshape(-1, 2) / shape - 0.5
+    npt.assert_allclose(gdcf(traj, shape), 1 / len(traj), rtol=1e-6)
+
+    weights = gdcf(np.concatenate([traj, traj[:1]]), shape)
+    npt.assert_allclose(weights[[0, -1]], weights[1] / 2, rtol=1e-6)
+
+
+def test_gdcf_radial():
+    """The overlap weights follow the ramp, but around the center."""
+    traj, shape = CasesTrajectories().case_nyquist_radial2D()
+    distance = radial_distance(traj, shape)
+    result = gdcf(traj, shape)
+    assert_correlate(
+        result / np.mean(result),
+        distance / np.mean(distance),
+        slope=1,
+        slope_err=0.05,
+        r_value_err=0.01,
+    )
+
+
+def test_gdcf_operator():
+    """The method is available by name in the operators."""
+    traj, shape = CasesTrajectories().case_radial2D()
+    operator = get_operator("finufft")(traj, shape, density="gdcf")
+    npt.assert_allclose(operator.density, gdcf(traj, shape), rtol=1e-5)
 
 
 @mark.parametrize("osf", [1, 1.5, 2])
