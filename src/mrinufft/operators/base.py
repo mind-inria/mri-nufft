@@ -1026,14 +1026,14 @@ class FourierOperatorSimple(FourierOperatorBase):
         T, B, C = self.n_trans, self.n_batchs, self.n_coils
         K, XYZ = self.n_samples, self.shape
         dataf = data.reshape((B, *XYZ))
+        xp = get_array_module(data)
         if ksp is None:
-            xp = get_array_module(data)
             ksp = xp.empty((B * C, K), dtype=self.cpx_dtype)
         chunks = self._bc_chunks
         for i in range(B * C // T):
             idx_coils = chunks[i] % C
             idx_batch = chunks[i] // C
-            coil_img = self.smaps[idx_coils].reshape((T, *XYZ))
+            coil_img = xp.asarray(self.smaps[idx_coils]).reshape((T, *XYZ))
             coil_img *= dataf[idx_batch]
             self._op(coil_img, ksp[i * T : (i + 1) * T])
         ksp = ksp.reshape((B, C, K))
@@ -1093,7 +1093,7 @@ class FourierOperatorSimple(FourierOperatorBase):
             idx_coils = chunks[i] % C
             idx_batch = chunks[i] // C
             self._adj_op(coeffs_flat[i * T : (i + 1) * T], img_batched)
-            img_batched *= self.smaps[idx_coils].conj()
+            img_batched *= xp.asarray(self.smaps[idx_coils].conj())
             for t, b in enumerate(idx_batch):
                 img[b] += img_batched[t]
         img = img.reshape((B, 1, *XYZ))
@@ -1155,13 +1155,13 @@ class FourierOperatorSimple(FourierOperatorBase):
         for i in range(B * C // T):
             idx_coils = chunks[i] % C
             idx_batch = chunks[i] // C
-            coil_img = self.smaps[idx_coils].reshape((T, *XYZ))
+            coil_img = xp.asarray(self.smaps[idx_coils]).reshape((T, *XYZ))
             coil_img *= dataf[idx_batch]
             self._op(coil_img, coil_ksp)
             coil_ksp *= inv_norm
             coil_ksp -= obs_dataf[i * T : (i + 1) * T]
             self._adj_op(coil_ksp, coil_img)
-            coil_img *= self.smaps[idx_coils].conj()
+            coil_img *= xp.asarray(self.smaps[idx_coils].conj())
             for t, b in enumerate(idx_batch):
                 grad[b] += coil_img[t]
         grad *= inv_norm

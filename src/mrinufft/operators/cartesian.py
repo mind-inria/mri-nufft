@@ -5,6 +5,7 @@ and adjoint operations for Cartesian MRI reconstruction.
 """
 
 from __future__ import annotations
+from functools import cached_property
 from typing import Literal
 
 from numpy.typing import NDArray
@@ -109,6 +110,7 @@ class MRICartesianOperator(FourierOperatorSimple):
             n_coils=n_coils,
             n_batchs=n_batchs,
             n_trans=n_trans,
+            smaps=smaps,
             raw_op=RawMRICartesianOperator(mask, shape),
             squeeze_dims=squeeze_dims,
         )
@@ -121,10 +123,10 @@ class MRICartesianOperator(FourierOperatorSimple):
         """Mask of the Cartesian sampling pattern."""
         return self.raw_op.mask
 
-    @property
-    def n_samples(self):
+    @cached_property
+    def n_samples(self) -> int:
         """Number of samples in the Cartesian sampling pattern."""
-        return sum(self.mask.flatten())  # count non-zeros element in the mask
+        return int(get_array_module(self.mask).count_nonzero(self.mask))
 
     def compute_density(self, method=None):
         """Density is not supported for Cartesian Operator."""
