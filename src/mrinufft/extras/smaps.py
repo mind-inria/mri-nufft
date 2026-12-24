@@ -325,9 +325,6 @@ def low_frequency(
     sampling and parallel reception MRI. 10th IEEE Sensor Array and Multichannel
     Signal Processing workshop, Jul 2018, Sheffield, United Kingdom. ⟨hal-01782428v1⟩
     """
-    # defer import to later to prevent circular import
-    from mrinufft import get_operator
-
     try:
         from skimage.filters import gaussian, threshold_otsu
         from skimage.morphology import convex_hull_image
@@ -338,6 +335,8 @@ def low_frequency(
             "or using `pip install scikit-image`."
         ) from err
 
+    if isinstance(threshold, float | int):
+        threshold = (threshold,) * len(shape)
     k_space, samples, dc = _extract_kspace_center(
         kspace_data=kspace_data,
         kspace_loc=traj,
@@ -351,12 +350,21 @@ def low_frequency(
         traj.shape[0],
         threshold,
     )
-    Smaps = get_operator(backend)(
-        samples,
-        shape,
-        n_coils=k_space.shape[-2],
-        squeeze_dims=True,
-    ).pinv_solver(k_space, max_iter=max_iter)
+    xp = get_array_module(k_space)
+    width = np.asarray(shape)
+    if not callable(window_fun):
+        # The k-space vanishes outside of the threshold. The zeros up to twice this
+        # distance are kept, as they regularize the reconstruction.
+        # The cosine windows only use the first threshold.
+        ellipse = window_fun in ("ellipse", "rect")
+        band = np.minimum(2 * np.asarray(threshold if ellipse else threshold[0]), 0.5)
+        inside = xp.all(xp.abs(samples) <= xp.asarray(band, samples.dtype), axis=1)
+        samples, k_space = samples[inside], k_space[..., inside]
+        width = 2 * np.ceil(band * width).astype(int)
+    Smaps = _center_pinv(samples, shape, k_space, backend, width, max_iter)
+    if Smaps.shape[1:] != tuple(shape):
+        kspace_center = fft(Smaps, dims=len(shape))
+        Smaps = ifft(_crop_or_pad(kspace_center, (len(Smaps), *shape)), dims=len(shape))
     logger.debug(
         "low_frequency: pinv_solver reconstruction done, shape=%s", Smaps.shape
     )
