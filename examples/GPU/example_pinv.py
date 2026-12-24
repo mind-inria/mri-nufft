@@ -194,7 +194,7 @@ plt.show()
 #
 # .. math::
 
-#    \min_x \|Ax - b\|_2^2 + \gamma \|x\|_2^2
+#    \min_x \|Ax - b\|_2^2 + \gamma^2 \|x\|_2^2
 
 # where :math:`\gamma` is the regularization parameter.
 
