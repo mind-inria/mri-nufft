@@ -90,7 +90,7 @@ def test_cartesian_data_consistency(operator, ref_operator):
         ref_operator.data_consistency(image, kspace),
     ):
         assert_almost_allclose(grad, expected, atol=1e-4, rtol=1e-4, mismatch=5)
-        
+
 
 @parametrize_array_interface()
 @mark.parametrize("n_trans", [1, 4])
