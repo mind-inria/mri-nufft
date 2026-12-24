@@ -87,8 +87,19 @@ if CUPY_AVAILABLE:
         return cp.linalg.norm(x.reshape(x.shape[0], -1), axis=-1)
 
 
+def _norm_batched_host(x: NDArray) -> NDArray:
+    """Norm of each batch, in the host memory.
+
+    The solvers do many operations on these few values. On the GPU, each would launch
+    a kernel, and each test would wait for it.
+    """
+    if get_array_module(x).__name__ == "cupy":
+        return cp.asnumpy(_norm_batched_cp(x))
+    return _norm_batched_np(x)
+
+
 def _bc_left(x, y):
-    """Broadcast x to y shape, starting from first axis.
+    """Broadcast x to y shape and device, starting from first axis.
 
     Usefull for applying batch-wise scaling factors. as regular numpy
     broadcasting start from the last axis.
@@ -105,7 +116,9 @@ def _bc_left(x, y):
     NDArray
         Broadcasted array.
     """
-    return x.reshape(x.shape + (1,) * (y.ndim - x.ndim))
+    if x.size == 1:
+        return x.item()  # no transfer to the GPU
+    return get_array_module(y).asarray(x.reshape(x.shape + (1,) * (y.ndim - x.ndim)))
 
 
 @with_numpy_cupy
@@ -337,12 +350,12 @@ def lsqr(
             x_init = _scaled_dcp(operator, kspace_data)
         old_density = operator.density
         operator.density = None
-    norm_batched = _norm_batched_cp if xp.__name__ == "cupy" else _norm_batched_np
+    norm_batched = _norm_batched_host
     ctol = 0
     if conlim > 0:
         ctol = 1 / conlim
 
-    eps = xp.finfo(kspace_data.dtype).eps
+    eps = np.finfo(kspace_data.dtype).eps
 
     kspace_data = kspace_data.reshape(operator.ksp_full_shape)
     if kspace_data.ndim > 1:
@@ -359,7 +372,7 @@ def lsqr(
             x0 = x0.reshape(operator.img_full_shape)
             x_init = xp.copy(x0).reshape(operator.img_full_shape)
     else:
-        x_init = x_init.reshape(operator.img_full_shape)
+        x_init = x_init.reshape(operator.img_full_shape).copy()
     x = x_init
 
     beta = bnorm.copy()
@@ -370,25 +383,25 @@ def lsqr(
         u -= operator.op(x).reshape(operator.ksp_full_shape)
         beta = norm_batched(u)
 
-    if xp.all(beta) > 0:
+    if np.all(beta) > 0:
         u /= _bc_left(beta, u)
         v = operator.adj_op(u).reshape(operator.img_full_shape)
         alpha = norm_batched(v)
     else:
         v = xp.copy(x)
-        alpha = xp.zeros(v.shape[0])
+        alpha = np.zeros(v.shape[0])
 
-    if xp.any((alpha * beta) == 0):
+    if np.any((alpha * beta) == 0):
         if old_density is not None:
             operator.density = old_density
         return x
 
-    if xp.all(alpha) > 0:
+    if np.all(alpha) > 0:
         v /= _bc_left(alpha, v)
     w = xp.copy(v)
 
     rhobar = alpha
-    phibar = rnorm = r1norm = beta
+    phibar = rnorm = beta
     arnorm = alpha * beta
 
     ddnorm = res2 = xnorm = xxnorm = z = anorm = acond = 0.0
@@ -404,16 +417,16 @@ def lsqr(
         u += operator.op(v).reshape(operator.ksp_full_shape)
         beta = norm_batched(u)
 
-        if xp.all(beta) > 0:
+        if np.all(beta) > 0:
             u /= _bc_left(beta, u)
-            anorm = xp.sqrt(anorm**2 + alpha**2 + beta**2 + dampsq)
+            anorm = np.sqrt(anorm**2 + alpha**2 + beta**2 + dampsq)
             v *= -_bc_left(beta, v)
             v += operator.adj_op(u).reshape(operator.img_full_shape)
             alpha = norm_batched(v)
-            if xp.all(alpha) > 0:
+            if np.all(alpha) > 0:
                 v /= _bc_left(alpha, v)
         if damp:
-            rhobar1 = xp.sqrt(rhobar**2 + dampsq)
+            rhobar1 = np.sqrt(rhobar**2 + dampsq)
             cs1 = rhobar / rhobar1
             sn1 = damp / rhobar1
             psi = sn1 * phibar
@@ -448,8 +461,8 @@ def lsqr(
         gambar = -cs2 * rho
         rhs = phi - delta * z
         zbar = rhs / gambar
-        xnorm = xp.sqrt(xxnorm + zbar**2)
-        gamma = xp.sqrt(gambar**2 + theta**2)
+        xnorm = np.sqrt(xxnorm + zbar**2)
+        gamma = np.sqrt(gambar**2 + theta**2)
         cs2 = gambar / gamma
         sn2 = theta / gamma
         z = rhs / gamma
@@ -458,26 +471,11 @@ def lsqr(
         # Test for convergence.
         # First, estimate the condition of the matrix  Abar,
         # and the norms of  rbar  and  Abar'rbar.
-        acond = anorm * xp.sqrt(ddnorm)
+        acond = anorm * np.sqrt(ddnorm)
         res1 = phibar**2
         res2 += psi**2
-        rnorm = xp.sqrt(res1 + res2)
-        arnorm = alpha * xp.abs(tau)
-
-        # Distinguish between
-        #    r1norm = ||b - Ax|| and
-        #    r2norm = rnorm in current code
-        #           = sqrt(r1norm^2 + damp^2*||x - x0||^2).
-        #    Estimate r1norm from
-        #    r1norm = sqrt(r2norm^2 - damp^2*||x - x0||^2).
-        # Although there is cancellation, it might be accurate enough.
-        if damp > 0:
-            r1sq = rnorm**2 - dampsq * xxnorm
-            r1norm = xp.sqrt(xp.abs(r1sq))
-            if r1sq < 0:
-                r1norm = -r1norm
-        else:
-            r1norm = rnorm
+        rnorm = np.sqrt(res1 + res2)
+        arnorm = alpha * np.abs(tau)
 
         # Now use these norms to estimate certain other quantities,
         # some of which will be small near a solution.
@@ -498,18 +496,18 @@ def lsqr(
                 callback(x, operator, kspace_data, damp=damp, x0=x0)
             )
 
-        if xp.all(1 + test3 <= 1):
+        if np.all(1 + test3 <= 1):
             istop = 6
-        elif xp.all(1 + test2 <= 1):
+        elif np.all(1 + test2 <= 1):
             istop = 5
-        elif xp.all(1 + t1 <= 1):
+        elif np.all(1 + t1 <= 1):
             istop = 4
         # Allow for tolerances set by the user.
-        elif xp.all(test3 <= ctol):
+        elif np.all(test3 <= ctol):
             istop = 3
-        elif xp.all(test2 <= atol):
+        elif np.all(test2 <= atol):
             istop = 2
-        elif xp.all(test1 <= rtol):
+        elif np.all(test1 <= rtol):
             istop = 1
 
         if istop:
@@ -594,7 +592,7 @@ def lsmr(
             x_init = _scaled_dcp(operator, kspace_data)
         old_density = operator.density
         operator.density = None
-    norm_batched = _norm_batched_cp if xp.__name__ == "cupy" else _norm_batched_np
+    norm_batched = _norm_batched_host
 
     ctol = 0
     if conlim > 0:
@@ -632,7 +630,7 @@ def lsmr(
             x0 = x0.reshape(operator.img_full_shape)
             x_init = xp.copy(x0).reshape(operator.img_full_shape)
     else:
-        x_init = x_init.reshape(operator.img_full_shape)
+        x_init = x_init.reshape(operator.img_full_shape).copy()
     x = x_init
 
     beta = normb.copy()
@@ -643,23 +641,23 @@ def lsmr(
         u -= A(x)
         beta = norm_batched(u)
 
-    if xp.all(beta) > 0:
+    if np.all(beta) > 0:
         u /= _bc_left(beta, u)
         v = AT(u)
         alpha = norm_batched(v)
     else:
         v = xp.copy(x)
-        alpha = xp.zeros(v.shape[0])
+        alpha = np.zeros(v.shape[0])
 
-    if xp.any((alpha * beta) == 0):
+    if np.any((alpha * beta) == 0):
         if old_density is not None:
             operator.density = old_density
         return x
 
-    if xp.all(alpha) > 0:
+    if np.all(alpha) > 0:
         v /= _bc_left(alpha, v)
 
-    damp = xp.full(operator.n_batchs, damp, xp.float32)
+    damp_ = np.full(operator.n_batchs, damp, np.float32)
 
     # initialize variable for 1st iteration
     itn = 0
@@ -687,8 +685,8 @@ def lsmr(
 
     normA2 = alpha * alpha
     maxrbar = 0
-    minrbar = 1e100
-    normA = xp.sqrt(normA2)
+    minrbar = np.inf
+    normA = np.sqrt(normA2)
     condA = 1
     normx = 0
 
@@ -703,15 +701,15 @@ def lsmr(
         u += A(v)
         beta = norm_batched(u)
 
-        if xp.all(beta) > 0:
+        if np.all(beta) > 0:
             u /= _bc_left(beta, u)
             v *= -_bc_left(beta, v)
             v += AT(u)
             alpha = norm_batched(v)
-            if xp.all(alpha) > 0:
+            if np.all(alpha) > 0:
                 v /= _bc_left(alpha, v)
 
-        chat, shat, alphahat = _sym_ortho(alphabar, damp)
+        chat, shat, alphahat = _sym_ortho(alphabar, damp_)
 
         rhoold = rho
         c, s, rho = _sym_ortho(alphahat, beta)
@@ -761,19 +759,19 @@ def lsmr(
         tautildeold = (zetaold - thetatildeold * tautildeold) / rhotildeold
         taud = (zeta - thetatilde * tautildeold) / rhodold
         d = d + betacheck * betacheck
-        normr = xp.sqrt(d + (betad - taud) ** 2 + betadd * betadd)
+        normr = np.sqrt(d + (betad - taud) ** 2 + betadd * betadd)
 
         # Estimate ||A||.
         normA2 = normA2 + beta * beta
-        normA = xp.sqrt(normA2)
+        normA = np.sqrt(normA2)
         normA2 = normA2 + alpha * alpha
 
         # Estimate cond(A).
         # We use the batch dimension for getting better estimates
-        maxrbar = xp.max(xp.maximum(maxrbar, rhobarold))
+        maxrbar = np.max(np.maximum(maxrbar, rhobarold))
         if itn > 1:
-            minrbar = xp.min(xp.minimum(minrbar, rhobarold))
-        condA = xp.mean(xp.maximum(maxrbar, rhotemp) / xp.minimum(minrbar, rhotemp))
+            minrbar = np.min(np.minimum(minrbar, rhobarold))
+        condA = np.mean(np.maximum(maxrbar, rhotemp) / np.minimum(minrbar, rhotemp))
 
         # Test for convergence.
 
@@ -785,10 +783,10 @@ def lsmr(
         # some of which will be small near a solution.
 
         test1 = normr / normb
-        if xp.all((normA * normr) != 0):
+        if np.all((normA * normr) != 0):
             test2 = normar / (normA * normr)
         else:
-            test2 = xp.inf
+            test2 = np.inf
         test3 = 1 / condA
         t1 = test1 / (1 + normA * normx / normb)
         rtol = btol + atol * normA * normx / normb
@@ -804,18 +802,18 @@ def lsmr(
                 callback(x, operator, kspace_data, damp=damp, x0=x0)
             )
 
-        if xp.all(1 + test3 <= 1):
+        if np.all(1 + test3 <= 1):
             istop = 6
-        elif xp.all(1 + test2 <= 1):
+        elif np.all(1 + test2 <= 1):
             istop = 5
-        elif xp.all(1 + t1 <= 1):
+        elif np.all(1 + t1 <= 1):
             istop = 4
         # Allow for tolerances set by the user.
-        elif xp.all(test3 <= ctol):
+        elif np.all(test3 <= ctol):
             istop = 3
-        elif xp.all(test2 <= atol):
+        elif np.all(test2 <= atol):
             istop = 2
-        elif xp.all(test1 <= rtol):
+        elif np.all(test1 <= rtol):
             istop = 1
 
         if istop:
