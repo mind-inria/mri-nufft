@@ -262,9 +262,6 @@ def test_pinv_solver(operator, kspace_data, optim):
 @parametrize_array_interface("numpy", "cupy")
 def test_interface_gram(operator, array_interface, image_data):
     """Test the Gram (toeplitz) interface of the operator."""
-    if operator.backend == "finufft" and operator.n_trans >= 2:
-        pytest.skip("Toeplitz kernel not implemented for n_trans >= 2")
-
     image_data_ = to_interface(image_data.copy(), array_interface)
 
     AHA_img = operator.adj_op(operator.op(image_data_))
@@ -284,6 +281,18 @@ def test_interface_gram(operator, array_interface, image_data):
     else:
         rtol = 2e-4
     npt.assert_allclose(AHA_img, G_img, rtol=rtol, atol=1e-4)
+
+
+@mark.backend("sigpy")
+def test_sigpy_gram_n_trans():
+    """The Toeplitz kernel does not depend on the number of transforms."""
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    single, batched = (
+        get_operator("sigpy")(samples, shape, n_coils=4, n_trans=n_trans)
+        for n_trans in (1, 2)
+    )
+    image = image_from_op(single)
+    npt.assert_allclose(batched.gram_op(image), single.gram_op(image), rtol=1e-4)
 
 
 @mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))

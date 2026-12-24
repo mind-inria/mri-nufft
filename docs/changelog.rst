@@ -69,7 +69,8 @@ Fixes
   overwrites the output image given on the GPU, instead of accumulating on it
   (:gh:`453`).
 - The Toeplitz Gram operator of ``cufinufft`` supports ``n_trans > 1``
-  (:gh:`453`).
+  (:gh:`453`), as well as those of ``finufft``, ``mlx-nufft`` and ``sigpy``
+  (:gh:`470`).
 - ``async_transfer`` is no longer ignored for host arrays that are already
   page-locked, or shared by several operators (:gh:`453`).
 - ``async_transfer=True`` no longer reuses the buffers of the outputs before they
