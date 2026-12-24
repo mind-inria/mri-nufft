@@ -71,3 +71,18 @@ def test_cartesian_n_samples():
     n_samples = get_operator("cartesian")(mask, shape).n_samples
     assert isinstance(n_samples, int)
     assert n_samples == 640
+
+
+def test_cartesian_norm_factor_scaling():
+    """Test that MRICartesianOperator uses orthonormal FFT scaling."""
+    N = 64
+    rng = np.random.default_rng(0)
+    x = (rng.standard_normal((N, N)) + 1j * rng.standard_normal((N, N))).astype(
+        np.complex64
+    )
+    op = get_operator("cartesian")(np.ones((N, N), dtype=bool), (N, N))
+    assert np.isclose(op.norm_factor, 2.0)
+    assert np.isclose(np.linalg.norm(op.op(x)) / np.linalg.norm(x), 0.5, rtol=1e-5)
+    assert_allclose(
+        op.adj_op(op.op(x)), x / (op.norm_factor**2), atol=1e-5, rtol=1e-5, interface="numpy"
+    )

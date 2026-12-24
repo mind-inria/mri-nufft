@@ -8,6 +8,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Literal
 
+import numpy as np
 from numpy.typing import NDArray
 
 from mrinufft._array_compat import _to_interface, get_array_module, with_numpy_cupy
@@ -123,6 +124,11 @@ class MRICartesianOperator(FourierOperatorSimple):
     def mask(self):
         """Mask of the Cartesian sampling pattern."""
         return self.raw_op.mask
+
+    @cached_property
+    def norm_factor(self) -> float:
+        """Normalization factor: the FFT is already orthonormal."""
+        return float(np.sqrt(2 ** len(self.shape)))
 
     @cached_property
     def n_samples(self) -> int:
