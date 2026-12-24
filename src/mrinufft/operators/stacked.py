@@ -86,6 +86,8 @@ class MRIStackedNUFFT(FourierOperatorBase):
     available = True  # the true availabily will be check at runtime.
     autograd_available = False
 
+    _has_weighted_toeplitz = False
+
     def __init__(
         self,
         samples: NDArray,

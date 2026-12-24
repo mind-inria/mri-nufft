@@ -23,6 +23,7 @@ from helpers import (
     to_interface,
 )
 from mrinufft import get_operator
+from mrinufft._array_compat import _array_to_numpy
 from mrinufft.extras import loss_l2_reg
 
 
@@ -283,6 +284,89 @@ def test_interface_gram(operator, array_interface, image_data):
     else:
         rtol = 2e-4
     npt.assert_allclose(AHA_img, G_img, rtol=rtol, atol=1e-4)
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))
+def test_gram_updated_operator(backend):
+    """The Toeplitz kernel follows the samples and the density of the operator."""
+    samples, shape = CasesTrajectories().case_nyquist_radial2D()
+    samples = samples.reshape(-1, 2).astype(np.float32)
+    density = np.linspace(0.5, 1, len(samples), dtype=np.float32)
+    operator = get_operator(backend)(samples, shape)
+    image = image_from_op(operator)
+    first = operator.gram_op(image)
+    operator.update_samples(samples / 2)
+    updated = operator.gram_op(image)
+    operator.density = density
+    weighted = operator.gram_op(image)
+    for result, kwargs in ((updated, {}), (weighted, {"density": density})):
+        fresh = get_operator(backend)(samples / 2, shape, **kwargs)
+        npt.assert_allclose(result, fresh.gram_op(image), rtol=1e-3, atol=1e-4)
+    assert not np.allclose(first, updated, rtol=1e-2)
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))
+@mark.parametrize("attribute", ["samples", "density"])
+def test_gram_inplace_update(backend, attribute):
+    """The Toeplitz kernel follows arrays changed in place and set again."""
+    samples, shape = CasesTrajectories().case_random2D()
+    operator = get_operator(backend)(samples.astype(np.float32), shape)
+    if attribute == "density":
+        operator.density = np.linspace(0.5, 1, len(samples), dtype=np.float32)
+    image = image_from_op(operator)
+    operator.gram_op(image)
+    if attribute == "samples":
+        operator._samples *= 0.5
+        operator.update_samples(operator.samples, unsafe=True)
+    else:
+        operator.density *= operator.density
+    direct = operator.adj_op(operator.op(image))
+    rtol = 5e-2 if backend == "gpunufft" else 1e-3
+    error = np.linalg.norm(operator.gram_op(image) - direct)
+    assert error < rtol * np.linalg.norm(direct)
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))
+def test_gram_estimated_density(backend):
+    """The estimated density is applied once by the Gram operator after an update."""
+    samples, shape = CasesTrajectories().case_random2D()
+    samples = samples.astype(np.float32)
+    operator = get_operator(backend)(samples, shape, density="pipe")
+    image = image_from_op(operator)
+    operator.gram_op(image)
+    operator.update_samples(samples / 2)
+    direct = operator.adj_op(operator.op(image))
+    rtol = 5e-2 if backend == "gpunufft" else 1e-3
+    error = np.linalg.norm(operator.gram_op(image) - direct)
+    assert error < rtol * np.linalg.norm(direct)
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft", "gpunufft"))
+def test_gram_failure_keeps_density(backend):
+    """The density is kept if the Toeplitz kernel cannot be computed."""
+    samples, _ = CasesTrajectories().case_random2D()
+    density = np.linspace(0.5, 1, len(samples), dtype=np.float32)
+    operator = get_operator(backend)(samples, (33, 32), density=density)
+    with pytest.raises(ValueError):
+        operator.compute_toeplitz_kernel()
+    npt.assert_array_equal(_array_to_numpy(operator.density), density)
+
+
+@mark.parametrize("backend", param_backends("torchkbnufft-cpu", "torchkbnufft-gpu"))
+def test_gram_updated_torchkbnufft(backend):
+    """The Toeplitz kernel of torchkbnufft follows the samples of the operator."""
+    torch = pytest.importorskip("torch")
+    samples, shape = CasesTrajectories().case_random2D()
+    operator = get_operator(backend)(
+        samples.astype(np.float32), shape, squeeze_dims=False
+    )
+    image = torch.as_tensor(image_from_op(operator), device=operator.device)
+    image = image.reshape(1, 1, *shape)
+    operator.gram_op(image)
+    operator.update_samples(operator.samples / 2)
+    direct = operator.adj_op(operator.op(image))
+    error = torch.linalg.norm(operator.gram_op(image) - direct)
+    assert error < 1e-3 * torch.linalg.norm(direct)
 
 
 @mark.parametrize("backend", param_backends("cufinufft", "gpunufft"))

@@ -4,7 +4,7 @@ import numpy as np
 from collections.abc import Callable
 from pathlib import Path
 from hashlib import md5
-from functools import wraps
+from functools import lru_cache, wraps
 from mrinufft._array_compat import CUPY_AVAILABLE
 
 if CUPY_AVAILABLE:
@@ -100,6 +100,39 @@ if CUPY_AVAILABLE:
         """,
         "toeplitz_accumulate_kernel",
     )
+
+    @lru_cache
+    def _hermitian_product_kernel(rank: int):
+        """Kernel of the product by a Hermitian matrix at every point, in place.
+
+        Only the upper triangle of the matrix is stored, row by row. The rank has to
+        be known at compile time.
+        """
+        return cp.ElementwiseKernel(
+            "raw K upper, int64 size",
+            "raw T vectors",
+            f"""
+            T in[{rank}];
+            T out[{rank}];
+            for (int row = 0; row < {rank}; row++) {{
+                in[row] = vectors[row * size + i];
+                out[row] = T(0);
+            }}
+            ptrdiff_t j = i;
+            for (int row = 0; row < {rank}; row++) {{
+                out[row] += upper[j] * in[row];
+                j += size;
+                for (int col = row + 1; col < {rank}; col++, j += size) {{
+                    const K value = upper[j];
+                    out[row] += value * in[col];
+                    out[col] += conj(value * conj(in[row]));
+                }}
+            }}
+            for (int row = 0; row < {rank}; row++)
+                vectors[row * size + i] = out[row];
+            """,
+            f"hermitian_product_{rank}_kernel",
+        )
 
 
 # Load CSS4 colors

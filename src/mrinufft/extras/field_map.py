@@ -658,6 +658,107 @@ def compute_mti_coefficients(
 
 
 @with_numpy
+def _compute_gram_segments(
+    field_map: NDArray,
+    readout_time: NDArray,
+    mask: NDArray | None = None,
+    tol: float = 1e-4,
+) -> tuple[NDArray, NDArray]:
+    r"""Time segmentation of the off-resonance term of the Gram operator.
+
+    Approximate the term of every pair of voxels with real interpolators :math:`b`:
+
+    .. math::
+
+        e^{(\bar z_j + z_k) t} \approx \sum_{l=1}^L b_l(t) e^{(\bar z_j + z_k) t_l}
+
+    so that the Gram operator is a sum of :math:`L` Toeplitz operators [1]_, whereas
+    the interpolators of the forward operator require :math:`L^2` of them.
+
+    The least squares fit over the pairs does not need their (autocorrelated)
+    histogram: with :math:`h` the histogram of the field map, the inner product of
+    the terms at the times :math:`s` and :math:`t` is
+    :math:`|\sum_k h_k e^{z_k s + \bar z_k t}|^2`. The times :math:`t_l` are the
+    Chebyshev nodes of the readout: with uniform ones the fit is ill-conditioned.
+
+    Parameters
+    ----------
+    field_map : NDArray
+        Complex-valued field map, in rad/s.
+    readout_time : NDArray
+        Time points of shape ``(Nt,)``, in s.
+    mask : NDArray, optional
+        Voxels taken into account in the fit.
+    tol : float, default 1e-4
+        Largest relative RMS error over the pairs of voxels, at any time. It sets the
+        number of segments :math:`L`.
+
+    Returns
+    -------
+    times: NDArray
+        The times :math:`t_l`, of shape ``(L,)``.
+    interpolators: NDArray
+        The interpolators :math:`b_l(t)`, of shape ``(L, Nt)``.
+
+    References
+    ----------
+    .. [1] Fessler JA, Lee S, Olafsson VT, Shi HR, Noll DC. Toeplitz-based iterative
+       image reconstruction for MRI with correction for magnetic field inhomogeneity.
+       IEEE Trans Signal Process. 2005;53(9):3393-3402. doi: 10.1109/TSP.2005.853152
+    """
+    counts, z, _, _ = _create_histogram(field_map, mask, readout_time)
+    z = z[counts > 0].astype(np.complex128)
+    h = counts[counts > 0] / counts.sum()
+    t = readout_time.astype(np.float64)
+    center, radius = (t.max() + t.min()) / 2, (t.max() - t.min()) / 2
+
+    def exponentials(times):
+        return np.exp(np.outer(times, z))
+
+    def get_segments(L):
+        return center + radius * np.cos(np.pi * (np.arange(L) + 0.5) / L)
+
+    def fit(E, segments):
+        Es = exponentials(segments)
+        gram = np.abs((Es * h) @ Es.conj().T) ** 2
+        rhs = np.abs((Es * h) @ E.conj().T) ** 2
+        b = np.linalg.pinv(gram, rcond=1e-12, hermitian=True) @ rhs
+        energy = (np.abs(E) ** 2 @ h) ** 2
+        residual = energy - 2 * np.sum(b * rhs, 0) + np.sum(b * (gram @ b), 0)
+        return b, np.sqrt(np.max(np.clip(residual, 0, None) / energy))
+
+    # Twice the time-bandwidth product of the field map, for the difference of 2 voxels.
+    bandwidth = 2 * _time_bandwidth(z, t)
+    max_L = 2 * int(np.ceil(bandwidth)) + 30
+    # The number of segments is selected on fewer times than the readout has.
+    E = exponentials(center + radius * np.linspace(-1, 1, 8 * max_L))
+    too_low, L = 0, max_L
+    _, err = fit(E, get_segments(L))
+    while err < tol and L - too_low > 1:
+        middle = (too_low + L) // 2
+        _, middle_err = fit(E, get_segments(middle))
+        if middle_err < tol:
+            L, err = middle, middle_err
+        else:
+            too_low = middle
+    if err >= tol:
+        logger.warning(
+            "off-resonance: the Gram operator is approximated up to %.1e with %d "
+            "segments, instead of %.1e.",
+            err,
+            L,
+            tol,
+        )
+    logger.debug("off-resonance: Gram operator with %d segments, error %.1e", L, err)
+    # By chunks, to bound the memory of the exponentials.
+    n_chunks = 1 + t.size * z.size // _MAX_E_SIZE
+    segments = get_segments(L)
+    chunks = np.array_split(t, n_chunks)
+    b = [fit(exponentials(chunk), segments)[0] for chunk in chunks]
+    return segments, np.concatenate(b, axis=1)
+
+
+@with_numpy
 def _get_cluster_centers(hist_locs: NDArray, counts: NDArray, L: int) -> NDArray:
     """Quantized the fine histogram to L interpolators."""
     try:

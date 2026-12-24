@@ -1,10 +1,16 @@
 """Subspace NUFFT Operator wrapper."""
 
+from itertools import combinations_with_replacement
+
+import numpy as np
 from numpy.typing import NDArray
 from mrinufft._array_compat import (
+    Array,
     _get_device,
     _to_interface,
+    auto_cast,
     get_array_module,
+    with_numpy_cupy,
 )
 
 
@@ -49,6 +55,8 @@ class MRISubspace(FourierOperatorBase):
 
     available = True
 
+    _has_weighted_toeplitz = False
+
     def __init__(
         self,
         fourier_op: FourierOperatorBase,
@@ -60,6 +68,9 @@ class MRISubspace(FourierOperatorBase):
         self.subspace_basis = subspace_basis
         self.n_coeffs, self.n_frames = self.subspace_basis.shape
         self._basis_cache = {}
+        # Not the ones of the wrapped operator.
+        self._toeplitz_kernel = None
+        self._toeplitz_sources = None
 
     def _get_basis(self, xp, device):
         """Return ``subspace_basis`` converted to ``(xp, device)``, cached.
@@ -193,6 +204,91 @@ class MRISubspace(FourierOperatorBase):
             y = y.swapaxes(0, 1)
 
         return y
+
+    def compute_toeplitz_kernel(self) -> Array:
+        """Compute the Toeplitz kernels of the Gram operator.
+
+        The Gram operator couples the ``K`` coefficients with a ``K x K`` matrix at
+        every frequency. It is Hermitian: only the ``K * (K + 1) / 2`` kernels of its
+        upper triangle are stored, as real numbers if the basis is real.
+        """
+        from .toeplitz import (
+            _get_gram_module,
+            _split_toeplitz_kernels,
+            compute_toeplitz_kernel,
+        )
+
+        nufft = self._fourier_op
+        xp = _get_gram_module(nufft)
+        basis = _to_interface(self.subspace_basis, np, "cpu")
+        is_real = not np.any(basis.imag)
+        samples_xp = get_array_module(nufft.samples)
+        density = 1 if self.density is None else self.density.ravel()
+
+        def compute_kernel(row, col):
+            weights = basis[row] * basis[col].conj()
+            weights = np.repeat(weights, nufft.n_samples // self.n_frames)
+            weights = samples_xp.asarray(weights) * density
+            kernel = compute_toeplitz_kernel(nufft, weights.real)
+            if not is_real and row != col:
+                kernel = kernel + 1j * compute_toeplitz_kernel(nufft, weights.imag)
+            return xp.asarray(kernel)
+
+        pairs = list(combinations_with_replacement(range(self.n_coeffs), 2))
+        self._toeplitz_kernel = _split_toeplitz_kernels(
+            (compute_kernel(*pair) for pair in pairs),
+            len(pairs),
+            nufft.shape,
+            nufft.dtype if is_real else nufft.cpx_dtype,
+        )
+        self._toeplitz_sources = (self.samples, self.density)
+        return self._toeplitz_kernel
+
+    @with_numpy_cupy
+    def gram_op(self, data, toeplitz: bool = True):
+        """Compute the Gram operator, ``adj_op(op(data))``.
+
+        Parameters
+        ----------
+        data: NDArray
+            Subspace-projected image, as for ``op``.
+        toeplitz: bool, default True
+            If True, use the Toeplitz kernels, see :meth:`compute_toeplitz_kernel`.
+            If False, or if they are not available for the wrapped operator (stacked,
+            torchkbnufft or with off-resonance), use the direct method.
+
+        Returns
+        -------
+        NDArray
+            Array of the shape given by ``adj_op``.
+        """
+        from .toeplitz import (
+            _apply_per_coil,
+            _apply_split_toeplitz_kernels,
+            _get_split_phases,
+        )
+
+        self.check_shape(image=data)
+        nufft = self._fourier_op
+        if not toeplitz or not nufft._has_weighted_toeplitz:
+            return self.adj_op(self.op(data))
+        self._update_toeplitz_kernel()
+        kernels = self._toeplitz_kernel
+        xp = get_array_module(kernels)
+        phases = _get_split_phases(nufft.shape, nufft.cpx_dtype, xp)
+
+        unsqueezed = self.n_batchs != 1 or data.shape[0] == 1
+        images = data.swapaxes(0, 1) if unsqueezed else data
+        images = auto_cast(images, nufft.cpx_dtype)
+        images = images.reshape(self.n_coeffs, *nufft.img_full_shape)
+        gram = _apply_per_coil(
+            nufft,
+            images,
+            lambda x: _apply_split_toeplitz_kernels(x, kernels, phases, coupled=True),
+            xp,
+        )
+        gram = gram.reshape(self.n_coeffs, *nufft._safe_squeeze(gram[0]).shape)
+        return gram.swapaxes(0, 1) if unsqueezed else gram
 
     def _op(self, image, coeffs):
         return self._fourier_op._op(image, coeffs)

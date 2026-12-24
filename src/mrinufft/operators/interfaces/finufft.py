@@ -180,7 +180,7 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
             )
 
         else:
-            self._samples = new_samples
+            self._samples = new_samples[...]
 
         for typ in [2, "grad"]:
             if typ == "grad" and not self._grad_wrt_traj:

@@ -195,6 +195,8 @@ class FourierOperatorBase(ABC):
 
     backend: ClassVar[str]
     available: ClassVar[bool]
+    # If a Toeplitz kernel can be computed for any weights, with ``_adj_op``.
+    _has_weighted_toeplitz: ClassVar[bool] = True
 
     #: Backend-specific low-level NUFFT object, when the backend has one.
     raw_op: Any
@@ -205,6 +207,7 @@ class FourierOperatorBase(ABC):
         self._smaps: NDArray | None = None
         self._density: NDArray[np.floating] | None = None
         self._toeplitz_kernel: Array | None = None
+        self._toeplitz_sources: tuple | None = None
         self._n_coils = 1
         self._n_batchs = 1
         self.n_trans = 1
@@ -386,8 +389,7 @@ class FourierOperatorBase(ABC):
     def _gram_op_toeplitz_raw(self, data) -> NDArray:
         from .toeplitz import apply_toeplitz_kernel
 
-        if self._toeplitz_kernel is None:
-            self.compute_toeplitz_kernel()
+        self._update_toeplitz_kernel()
         return apply_toeplitz_kernel(data, self._toeplitz_kernel)  # type: ignore
 
     def data_consistency(self, image_data: ArrayT, obs_data: ArrayT) -> ArrayT:
@@ -420,7 +422,23 @@ class FourierOperatorBase(ABC):
         from .toeplitz import compute_toeplitz_kernel
 
         self._toeplitz_kernel = compute_toeplitz_kernel(self, self.density)
+        self._toeplitz_sources = (self.samples, self.density)
         return self._toeplitz_kernel
+
+    def _update_toeplitz_kernel(self) -> None:
+        """Compute the Toeplitz kernel if needed.
+
+        That is if there is none, or if the samples or the density have been set since
+        it was computed. Changing the content of these arrays without setting them is
+        not detected.
+        """
+        if self._toeplitz_kernel is not None:
+            if self._toeplitz_sources is None:
+                return
+            samples, density = self._toeplitz_sources
+            if samples is self.samples and density is self.density:
+                return
+        self.compute_toeplitz_kernel()
 
     def compute_smaps(
         self,
@@ -834,7 +852,9 @@ class FourierOperatorBase(ABC):
         elif len(new_density) != self.n_samples:
             raise ValueError("Density and samples should have the same length")
         else:
-            self._density = auto_cast(new_density, self.dtype)
+            # A new view, for `_update_toeplitz_kernel` to detect ``op.density *= w``,
+            # which sets the same array.
+            self._density = auto_cast(new_density, self.dtype)[...]
 
     @property
     def dtype(self):
@@ -878,7 +898,7 @@ class FourierOperatorBase(ABC):
 
         If unsafe is False, this is automatically handled.
         """
-        self._samples = new_samples
+        self._samples = new_samples[...]
 
     @property
     def n_samples(self) -> int:

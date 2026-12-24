@@ -404,7 +404,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
                 proper_trajectory(new_samples, normalize="pi"), copy=None
             ).astype(self.dtype, order="F", copy=False)
         else:
-            self._samples = new_samples
+            self._samples = new_samples[...]
         for typ in [1, 2, "grad"]:
             if typ == "grad" and not self._grad_wrt_traj:
                 continue
@@ -417,7 +417,8 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         if new_density is None:
             self._density = None
             return
-        self._density = cp.array(new_density, dtype=self.dtype, copy=None)
+        # A new view, see the base class.
+        self._density = cp.array(new_density, dtype=self.dtype, copy=None)[...]
 
     @with_numpy_cupy
     @nvtx_mark()

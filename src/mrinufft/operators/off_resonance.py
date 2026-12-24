@@ -3,12 +3,14 @@
 from __future__ import annotations
 from collections.abc import Callable
 from scipy.ndimage import zoom
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mrinufft._array_compat import (
     CUPY_AVAILABLE,
+    _array_to_numpy,
     _get_device,
     _to_numpy_cupy,
+    auto_cast,
     with_numpy_cupy,
 )
 import numpy as np
@@ -16,6 +18,7 @@ from numpy.typing import NDArray
 
 from mrinufft._array_compat import Array, get_array_module, is_host_array, is_cuda_array
 from mrinufft.extras import get_orc_factorization, get_complex_fieldmap_rad
+from mrinufft.extras.field_map import _compute_gram_segments
 from .base import FourierOperatorBase, power_method, get_operator, AUTOGRAD_AVAILABLE
 
 if TYPE_CHECKING:
@@ -85,6 +88,8 @@ class MRIFourierCorrected(FourierOperatorBase):
 
     """
 
+    _has_weighted_toeplitz = False
+
     def __init__(
         self,
         fourier_op: FourierOperatorBase,
@@ -96,6 +101,10 @@ class MRIFourierCorrected(FourierOperatorBase):
     ):
         self._fourier_op = fourier_op
         self.autograd_available = fourier_op.autograd_available
+        # Not the ones of the wrapped operator.
+        self._toeplitz_kernel = None
+        self._toeplitz_sources = None
+        self._toeplitz_tol = 1e-4
         self.squeeze_dims = self._fourier_op.squeeze_dims
         self._fourier_op.squeeze_dims = False  # we will manage shapes here.
 
@@ -132,6 +141,8 @@ class MRIFourierCorrected(FourierOperatorBase):
         )
         self.readout_time = readout_time
         self.n_shots = 1
+        self._field_map = None
+        self._toeplitz_kernel = None
 
         # _to_numpy_cupy passes tuples of arrays on as lists.
         if isinstance(interpolators, tuple | list):
@@ -158,6 +169,7 @@ class MRIFourierCorrected(FourierOperatorBase):
             return
         if field_map is None or readout_time is None:
             raise ValueError("field_map and readout_time are required.")
+        field_map: Any = get_complex_fieldmap_rad(field_map)
 
         xp = get_array_module(field_map)
         # Resize to match fourier shape
@@ -392,6 +404,131 @@ class MRIFourierCorrected(FourierOperatorBase):
         elif not on_gpu and is_cuda_array(img):
             img = img.get()
         return self._safe_squeeze(img)
+
+    def compute_toeplitz_kernel(self, tol: float | None = None) -> Array:
+        r"""Compute the Toeplitz kernels of the Gram operator.
+
+        The Gram operator is not Toeplitz with off-resonance, but it is approximated
+        by a sum of Toeplitz operators, each one for a time segment :math:`t_l` of the
+        readout, and applied to :math:`e^{z(\boldsymbol{r}) t_l} x(\boldsymbol{r})`
+        [1]_. These segments are not related to the interpolators of ``op`` and
+        ``adj_op``: they approximate the exact Gram operator directly.
+
+        Parameters
+        ----------
+        tol: float, optional
+            Relative error of the approximation, which sets the number of segments. It
+            is kept for the next computations. The default is ``1e-4``.
+
+        References
+        ----------
+        .. [1] Fessler JA, Lee S, Olafsson VT, Shi HR, Noll DC. Toeplitz-based
+           iterative image reconstruction for MRI with correction for magnetic field
+           inhomogeneity. IEEE Trans Signal Process. 2005;53(9):3393-3402.
+        """
+        from .toeplitz import (
+            _get_gram_module,
+            _split_toeplitz_kernels,
+            compute_toeplitz_kernel,
+        )
+
+        if self._field_map is None or self.readout_time is None:
+            raise ValueError(
+                "The Toeplitz kernels require a field map and a readout time, and not"
+                " explicit interpolators."
+            )
+        if tol is not None:
+            self._toeplitz_tol = tol
+        nufft = self._fourier_op
+        xp = _get_gram_module(nufft)
+        samples_xp = get_array_module(nufft.samples)
+        times, interpolators = _compute_gram_segments(
+            self._field_map, self.readout_time.ravel(), self.mask, self._toeplitz_tol
+        )
+        density = 1 if self.density is None else self.density.ravel()
+        kernels = (
+            xp.asarray(
+                compute_toeplitz_kernel(
+                    nufft,
+                    samples_xp.asarray(np.tile(b, self.n_shots), dtype=nufft.dtype)
+                    * density,
+                )
+            )
+            for b in _array_to_numpy(interpolators)
+        )
+        self._toeplitz_kernel = _split_toeplitz_kernels(
+            kernels, len(times), nufft.shape, nufft.dtype
+        )
+        self._toeplitz_times = _array_to_numpy(times).tolist()
+        # Outside of the mask, the field map is clamped to its range in the mask, as for
+        # the interpolators: the segments are not fitted for other values.
+        (z, mask), _ = _to_numpy_cupy(
+            (self._field_map, self.mask), device=_get_device(self._toeplitz_kernel)
+        )
+        zm = z if mask is None else z[mask.astype(bool)]
+        real = z.real.clip(zm.real.min(), zm.real.max())
+        imag = z.imag.clip(zm.imag.min(), zm.imag.max())
+        self._toeplitz_field_map = (real + 1j * imag).astype(nufft.cpx_dtype)
+        self._toeplitz_sources = (self.samples, self.density)
+        return self._toeplitz_kernel
+
+    @with_numpy_cupy
+    def gram_op(self, data, toeplitz: bool = True):
+        """Compute the Gram operator, ``adj_op(op(data))``.
+
+        Parameters
+        ----------
+        data: NDArray
+            N-D input image.
+        toeplitz: bool, default True
+            If True, use the Toeplitz kernels, see :meth:`compute_toeplitz_kernel`.
+            If False, or if they are not available (explicit interpolators, stacked or
+            torchkbnufft operators), use the direct method.
+
+        Returns
+        -------
+        NDArray
+            Array of the shape given by ``adj_op``.
+        """
+        from .toeplitz import _apply_per_coil, _get_split_phases
+
+        self.check_shape(image=data)
+        nufft = self._fourier_op
+        has_kernels = self._field_map is not None and nufft._has_weighted_toeplitz
+        if not toeplitz or not has_kernels:
+            return self.adj_op(self.op(data))
+        self._update_toeplitz_kernel()
+        xp = get_array_module(self._toeplitz_kernel)
+        phases = _get_split_phases(nufft.shape, nufft.cpx_dtype, xp)
+        images = auto_cast(data, nufft.cpx_dtype).reshape(1, *nufft.img_full_shape)
+        kernels = self._toeplitz_kernel
+        gram = _apply_per_coil(
+            nufft, images, lambda x: self._gram_op_segments(x, kernels, phases), xp
+        )
+        return self._safe_squeeze(gram[0])
+
+    def _gram_op_segments(self, image, kernels, phases):
+        """Compute the Gram operator of the image of a coil."""
+        from .toeplitz import _MIN_SIZE_SPLIT_FFT, _apply_split_toeplitz_kernels
+
+        xp = get_array_module(image)
+        n_segments = len(self._toeplitz_times)
+        # Large volumes are faster one by one.
+        step = 1 if image.size > _MIN_SIZE_SPLIT_FFT else n_segments
+        gram = xp.zeros_like(image)
+        for start in range(0, n_segments, step):
+            chunk = slice(start, start + step)
+            maps = xp.stack(
+                [
+                    xp.exp(self._toeplitz_field_map * t)
+                    for t in self._toeplitz_times[chunk]
+                ]
+            )
+            terms = _apply_split_toeplitz_kernels(
+                maps * image, kernels[:, chunk], phases
+            )
+            gram += xp.sum(maps.conj() * terms, axis=0, keepdims=True)
+        return gram
 
     def _op(self, image, coeffs):
         return self._fourier_op._op(image, coeffs)
