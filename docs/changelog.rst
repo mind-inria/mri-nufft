@@ -12,6 +12,13 @@ directly.
 Unreleased
 ----------
 
+Breaking changes
+^^^^^^^^^^^^^^^^
+
+- The ``damp`` of :func:`~mrinufft.extras.cg` is squared in the regularization, as
+  with ``lsqr`` and ``lsmr``: the same value now gives the same solution with the
+  three solvers. Pass ``sqrt(damp)`` to keep the previous one (:gh:`464`).
+
 New features
 ^^^^^^^^^^^^
 

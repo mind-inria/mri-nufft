@@ -860,7 +860,7 @@ def cg(
 
     .. math::
 
-        \arg\min \|A x - b\|_2^2 + \gamma \|x - x0\|_2^2
+        \arg\min \|A x - b\|_2^2 + \gamma^2 \|x - x0\|_2^2
 
     with :math:`\gamma` the damping. Each batch, and each coil without sensitivity
     maps, is an independent problem with its own step sizes.
@@ -895,12 +895,13 @@ def cg(
     else:
         image = x_init.reshape(operator.img_full_shape).copy()
 
+    dampsq = damp**2
     # Opposite of the gradient, updated with the image.
     residual = -operator.data_consistency(image, kspace_data).reshape(image.shape)
     if damp:
-        residual -= damp * image
+        residual -= dampsq * image
         if x0 is not None:
-            residual += damp * x0.reshape(image.shape)
+            residual += dampsq * x0.reshape(image.shape)
     direction = residual.copy()
     energy = _batched_vdot(residual, residual)
     threshold = tol**2 * energy
@@ -912,7 +913,7 @@ def cg(
             break
         gram = operator.adj_op(operator.op(direction)).reshape(image.shape)
         if damp:
-            gram += damp * direction
+            gram += dampsq * direction
         curvature = _batched_vdot(direction, gram)
         # Both are zero for a batch or a coil without signal.
         step = energy / xp.where(curvature == 0, 1, curvature)

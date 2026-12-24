@@ -45,10 +45,10 @@ def test_cg_solves_normal_equations(operator, matrix, kspace, damp, with_x0):
     x0 = np.full((N_COILS, *SHAPE), 1 + 2j) if with_x0 else None
     x = cg(operator, kspace, damp=damp, x0=x0, max_iter=200, tol=1e-10)
 
-    gram = matrix.conj().T @ matrix + damp * np.eye(matrix.shape[1])
+    gram = matrix.conj().T @ matrix + damp**2 * np.eye(matrix.shape[1])
     rhs = kspace @ matrix.conj()
     if with_x0:
-        rhs += damp * x0.reshape(N_COILS, -1)
+        rhs += damp**2 * x0.reshape(N_COILS, -1)
     expected = np.linalg.solve(gram, rhs.T).T.reshape(N_COILS, *SHAPE)
     for coil in range(N_COILS):
         npt.assert_allclose(
