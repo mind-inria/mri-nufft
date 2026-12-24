@@ -26,6 +26,8 @@ Improvements
 - The default number of ``"svd"`` off-resonance interpolators follows the rank of the
   phase term, instead of up to 10 times more. The corrected operators are faster and
   need less memory, with the same accuracy (:gh:`463`).
+- :func:`~mrinufft.density.cell_count` is about 30 times faster on large 3D
+  trajectories (:gh:`468`).
 
 Fixes
 ^^^^^
