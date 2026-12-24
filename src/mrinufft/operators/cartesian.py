@@ -81,6 +81,10 @@ class MRICartesianOperator(FourierOperatorSimple):
     backend = "cartesian"
     available = True
 
+    op = with_numpy_cupy(FourierOperatorSimple.op)
+    adj_op = with_numpy_cupy(FourierOperatorSimple.adj_op)
+    data_consistency = with_numpy_cupy(FourierOperatorSimple.data_consistency)
+
     def __init__(
         self,
         mask: NDArray,
@@ -114,9 +118,6 @@ class MRICartesianOperator(FourierOperatorSimple):
             raw_op=RawMRICartesianOperator(mask, shape),
             squeeze_dims=squeeze_dims,
         )
-        self.op = with_numpy_cupy(self.op)
-        self.adj_op = with_numpy_cupy(self.adj_op)
-        self.data_consistency = with_numpy_cupy(self.data_consistency)
 
     @property
     def mask(self):

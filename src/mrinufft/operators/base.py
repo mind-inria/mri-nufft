@@ -1191,14 +1191,15 @@ class FourierOperatorSimple(FourierOperatorBase):
 class FourierOperatorCPU(FourierOperatorSimple):
     """CPU implementation of the Fourier Operator.
 
-    This ensure that
+    This ensures that the backend only gets numpy arrays, whatever array module the
+    data comes from.
     """
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.op = with_numpy(self.op)
-        self.adj_op = with_numpy(self.adj_op)
-        self.data_consistency = with_numpy(self.data_consistency)
+    # Wrapped on the class: a wrapped bound method stored on the instance would be a
+    # reference cycle, and keep the operator in memory until the next collection.
+    op = with_numpy(FourierOperatorSimple.op)
+    adj_op = with_numpy(FourierOperatorSimple.adj_op)
+    data_consistency = with_numpy(FourierOperatorSimple.data_consistency)
 
 
 def power_method(
