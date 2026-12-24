@@ -31,6 +31,8 @@ Fixes
   for reconstruction, instead of the patient Sag, Cor and Tra axes.
 - The ``"svd"`` off-resonance interpolators computed on the GPU, from a field map
   on the GPU, were wrong with the default number of interpolators (:gh:`455`).
+- The ``cartesian`` operator has the same scale as the NUFFT backends: its outputs
+  were too small by a factor ``sqrt(prod(shape))`` (:gh:`448`).
 
 1.7.0 (2026-12-03)
 ------------------

@@ -5,8 +5,10 @@ and adjoint operations for Cartesian MRI reconstruction.
 """
 
 from __future__ import annotations
+from functools import cached_property
 from typing import Literal
 
+import numpy as np
 from numpy.typing import NDArray
 
 from mrinufft._array_compat import _to_interface, get_array_module, with_numpy_cupy
@@ -125,6 +127,16 @@ class MRICartesianOperator(FourierOperatorSimple):
     def n_samples(self):
         """Number of samples in the Cartesian sampling pattern."""
         return sum(self.mask.flatten())  # count non-zeros element in the mask
+
+    @cached_property
+    def norm_factor(self) -> float:
+        """Normalization factor of the operator.
+
+        The orthonormal FFT of the raw operator already divides by
+        ``sqrt(prod(shape))``: only the ``sqrt(2**ndim)`` of the NUFFT convention
+        remains to apply.
+        """
+        return float(np.sqrt(2 ** len(self.shape)))
 
     def compute_density(self, method=None):
         """Density is not supported for Cartesian Operator."""
