@@ -63,31 +63,29 @@ class RawSigpyNUFFT:
         """Forward Operator."""
         import sigpy.fourier as sgf
 
-        grid_data_ = grid_data.reshape(self.n_trans, *self.shape)
+        grid_data_ = grid_data.reshape(-1, *self.shape)
         ret = sgf.nufft(
             grid_data_,
             self.samples,
             oversamp=self._oversamp,
             width=self._width,
         )
-        ret = ret.reshape(self.n_trans, len(self.samples))
-        np.copyto(coeffs_data, ret)
+        np.copyto(coeffs_data, ret.reshape(coeffs_data.shape))
         return coeffs_data
 
     def adj_op(self, coeffs_data, grid_data):
         """Adjoint Operator."""
         import sigpy.fourier as sgf
 
-        coeffs_data_ = coeffs_data.reshape(self.n_trans, len(self.samples))
+        coeffs_data_ = coeffs_data.reshape(-1, len(self.samples))
         ret = sgf.nufft_adjoint(
             coeffs_data_,
             self.samples,
-            oshape=(self.n_trans, *self.shape),
+            oshape=(len(coeffs_data_), *self.shape),
             oversamp=self._oversamp,
             width=self._width,
         )
-        ret = ret.reshape(self.n_trans, *self.shape)
-        np.copyto(grid_data, ret)
+        np.copyto(grid_data, ret.reshape(grid_data.shape))
         return grid_data
 
 

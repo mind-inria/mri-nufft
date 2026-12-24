@@ -21,6 +21,7 @@ class RawMlxNufftPlan:
         self.ndim = len(shape)
         self.n_trans = n_trans
         self.eps = float(eps)
+        self.plan_kwargs = kwargs
         self.dtype = f"complex{samples.dtype.itemsize * 16}"
         self.plan = self._make_plan(**kwargs)
         self.grad_plan: mlx_nufft.Plan

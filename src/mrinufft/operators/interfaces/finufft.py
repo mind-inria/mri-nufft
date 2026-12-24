@@ -1,5 +1,7 @@
 """Finufft interface."""
 
+from contextlib import contextmanager
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -46,6 +48,7 @@ class RawFinufftPlan:
         self.eps = float(eps)
         self.n_trans = n_trans
         self.n_samples = len(samples)
+        self.plan_kwargs = kwargs
 
         self.plan = Plan(
             2,
@@ -154,6 +157,19 @@ class MRIfinufft(FourierOperatorCPU, _ToggleGradPlanMixin):
         )
 
         self.raw_op: RawFinufftPlan
+
+    @contextmanager
+    def _single_transform(self):
+        """Swap in a plan of a single transform, the one of ``raw_op`` runs n_trans."""
+        raw_op = self.raw_op
+        if self.n_trans != 1:
+            self.raw_op = self.raw_plan_class(
+                self._samples, self.shape, eps=raw_op.eps, **raw_op.plan_kwargs
+            )
+        try:
+            yield
+        finally:
+            self.raw_op = raw_op
 
     def update_samples(self, new_samples, unsafe=False):
         """Update the samples of the NUFFT operator.
