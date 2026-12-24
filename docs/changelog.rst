@@ -23,6 +23,9 @@ Improvements
 
 - The ``mlx-nufft`` extra accepts every ``0.3.x`` release of mlx-nufft from
   0.3.3 instead of exactly 0.3.3 (:gh:`447`).
+- The default number of ``"svd"`` off-resonance interpolators follows the rank of the
+  phase term, instead of up to 10 times more. The corrected operators are faster and
+  need less memory, with the same accuracy (:gh:`463`).
 
 Fixes
 ^^^^^

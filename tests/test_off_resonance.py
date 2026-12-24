@@ -248,6 +248,20 @@ def test_auto_bins_pointwise_accuracy(t0, with_r2s):
     assert err.max() < 1.1 * _BIN_TOL
 
 
+@mark.parametrize("readout", [1e-3, 10e-3, 40e-3])
+def test_svd_default_L(readout):
+    """The default L follows the time-bandwidth product, and is accurate."""
+    from mrinufft.extras.field_map import _BIN_TOL
+
+    b0 = np.linspace(-200, 200, 32 * 32, dtype=np.float32).reshape(32, 32)
+    t = np.linspace(-readout / 2, readout / 2, 500, dtype=np.float32)
+    B, C, _ = get_orc_factorization("svd")(b0, t, mask=None)
+    assert C.shape[0] <= np.ceil(400 * readout) + 12
+    approx = B @ C.reshape(C.shape[0], -1)
+    exact = np.exp(np.outer(t, 2j * np.pi * b0.ravel()))
+    npt.assert_allclose(approx, exact, atol=1.1 * _BIN_TOL)
+
+
 @mark.parametrize("method", ["svd", "mti", "mfi"])
 def test_constant_field_map(method):
     """A single occupied bin (fewer than L) does not break the factorizations."""
