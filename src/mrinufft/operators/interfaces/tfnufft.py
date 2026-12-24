@@ -57,8 +57,6 @@ class MRITensorflowNUFFT(FourierOperatorBase):
         self.n_coils = n_coils
         self.eps = eps
 
-        self.compute_density(density)
-
         if isinstance(samples, tf.Tensor):
             samples = samples.numpy()
         samples = proper_trajectory(
@@ -66,6 +64,7 @@ class MRITensorflowNUFFT(FourierOperatorBase):
         )
         self.samples = tf.convert_to_tensor(samples)
         self.dtype = samples.dtype
+        self.compute_density(density)
         self.compute_smaps(smaps)
         if self.smaps is not None and not isinstance(self.smaps, tf.Tensor):
             self.smaps = tf.convert_to_tensor(self.smaps)

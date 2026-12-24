@@ -365,7 +365,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         if new_density is None:
             self._density = None
             return
-        self._density = cp.array(new_density, copy=None)
+        self._density = cp.array(new_density, dtype=self.dtype, copy=None)
 
     @with_numpy_cupy
     @nvtx_mark()
