@@ -33,6 +33,10 @@ Improvements
   ``stacked`` backend also needs less memory (:gh:`466`).
 - The gradient with respect to the trajectory needs less memory: it does not store the
   position of every voxel anymore (:gh:`467`).
+- :func:`~mrinufft.extras.cg` uses the optimal step sizes of the linear conjugate
+  gradient instead of a fixed one, and converges as fast as ``lsqr``. Its ``tol`` is
+  now relative to the initial gradient, and it starts from ``x0`` without ``x_init``,
+  as documented (:gh:`464`).
 
 Fixes
 ^^^^^
