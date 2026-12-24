@@ -28,6 +28,9 @@ Improvements
   need less memory, with the same accuracy (:gh:`463`).
 - :func:`~mrinufft.density.cell_count` is about 30 times faster on large 3D
   trajectories (:gh:`468`).
+- On the CPU, the FFTs of the Toeplitz Gram operator and of the ``stacked`` backend
+  use several threads: ``OMP_NUM_THREADS``, or all the available cores. The
+  ``stacked`` backend also needs less memory (:gh:`466`).
 
 Fixes
 ^^^^^
@@ -43,6 +46,8 @@ Fixes
 - The density is cast to the precision of the operator. ``finufft`` and ``ducc0``
   failed with single precision samples and a double precision density, as given by
   ``voronoi``, ``cell_count`` and ``radial`` (:gh:`460`).
+- ``adj_op`` of the ``stacked`` backend without smaps returned double precision images
+  for single precision data (:gh:`466`).
 
 1.7.0 (2026-12-03)
 ------------------

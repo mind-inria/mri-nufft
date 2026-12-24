@@ -1,6 +1,9 @@
 """Toeplitz approximation of the Auto-adjoint operator for NUFFT."""
 
+import os
+from functools import partial
 from typing import TYPE_CHECKING
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -22,9 +25,25 @@ if CUPY_AVAILABLE:
     from mrinufft.operators.gpu_utils import _coil_combine_kernel
 
 
+def _n_threads() -> int:
+    """Return the number of threads of the NUFFT libraries, for the FFTs on the CPU."""
+    n_threads = os.environ.get("OMP_NUM_THREADS", "").split(",")[0]
+    if n_threads.isdigit():
+        return max(int(n_threads), 1)
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
 def _get_fftns(xp):
     if xp.__name__ == "numpy":
-        from scipy.fft import fftn, ifftn, irfftn
+        import scipy.fft
+
+        # SciPy uses a single thread by default.
+        workers = _n_threads()
+        fftn = partial(scipy.fft.fftn, workers=workers)
+        ifftn = partial(scipy.fft.ifftn, workers=workers)
+        irfftn = partial(scipy.fft.irfftn, workers=workers)
     elif xp.__name__ == "cupy":
         from cupyx.scipy.fft import fftn, ifftn, irfftn
     else:  # fallback for torch and others
