@@ -831,6 +831,15 @@ def lsmr(
     return x
 
 
+def _batched_vdot(a: NDArray, b: NDArray) -> NDArray:
+    """Real part of the dot product of each batch and coil, broadcastable to them."""
+    xp = get_array_module(a)
+    n_images = a.shape[0] * a.shape[1]
+    a_, b_ = a.reshape(n_images, -1), b.reshape(n_images, -1)
+    dots = xp.stack([xp.vdot(a_[i], b_[i]).real for i in range(n_images)])
+    return dots.reshape(a.shape[:2] + (1,) * (a.ndim - 2))
+
+
 @register_optim
 @with_numpy_cupy
 def cg(
@@ -845,27 +854,33 @@ def cg(
     callback: Callable | None = None,
 ):
     r"""
-    Perform conjugate gradient (CG) optimization for image reconstruction.
+    Solve a regularized linear least-squares problem with the conjugate gradient (CG).
 
-    The image is updated using the gradient of a data consistency term,
-    and a velocity vector is used to accelerate convergence.
+    The algorithm is applied to the normal equations of
+
+    .. math::
+
+        \arg\min \|A x - b\|_2^2 + \gamma^2 \|x - x0\|_2^2
+
+    with :math:`\gamma` the damping. Each batch, and each coil without sensitivity
+    maps, is an independent problem with its own step sizes.
 
     Parameters
     ----------
     ${base_params}
 
     tol: float
-        Tolerance for converge check.
+        Tolerance on the norm of the gradient, relative to the one of the initial
+        guess.
 
     ${returns}
 
     References
     ----------
-    https://en.m.wikipedia.org/wiki/Nonlinear_conjugate_gradient_method
+    Hestenes, M. R., & Stiefel, E. (1952). Methods of conjugate gradients for solving
+    linear systems. Journal of Research of the National Bureau of Standards, 49(6),
+    409-436.
     """
-    lipschitz_cst = operator.get_lipschitz_cst()
-    if operator.backend == "cufinufft":
-        lipschitz_cst = float(lipschitz_cst.get())  # ty: ignore[missing-attribute]
     xp = get_array_module(kspace_data)
     old_density = None
     if operator.uses_density:
@@ -873,46 +888,42 @@ def cg(
             x_init = _scaled_dcp(operator, kspace_data)
         old_density = operator.density
         operator.density = None
-    image = (
-        xp.zeros(operator.img_full_shape, dtype=kspace_data.dtype)
-        if x_init is None
-        else x_init.reshape(operator.img_full_shape)
-    )
-    velocity = xp.zeros_like(image)
+    if x_init is None:
+        x_init = x0
+    if x_init is None:
+        image = xp.zeros(operator.img_full_shape, dtype=kspace_data.dtype)
+    else:
+        image = x_init.reshape(operator.img_full_shape).copy()
 
-    grad = operator.data_consistency(image, kspace_data).reshape(
-        operator.img_full_shape
-    )
+    dampsq = damp**2
+    # Opposite of the gradient, updated with the image.
+    residual = -operator.data_consistency(image, kspace_data).reshape(image.shape)
     if damp:
+        residual -= dampsq * image
         if x0 is not None:
-            grad += damp * (image - x0)
-        else:
-            grad += damp * image
-    velocity = tol * velocity + grad / lipschitz_cst
-    image = image - velocity
+            residual += dampsq * x0.reshape(image.shape)
+    direction = residual.copy()
+    energy = _batched_vdot(residual, residual)
+    threshold = tol**2 * energy
 
     callbacks_results = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-        grad_new = operator.data_consistency(image, kspace_data).reshape(
-            operator.img_full_shape
-        )
-        if damp:
-            if x0 is not None:
-                grad_new += damp * (image - x0.reshape(operator.img_full_shape))
-            else:
-                grad_new += damp * image
-        if xp.linalg.norm(grad_new) <= tol:
+        if xp.all(energy <= threshold):
             break
+        gram = operator.adj_op(operator.op(direction)).reshape(image.shape)
+        if damp:
+            gram += dampsq * direction
+        curvature = _batched_vdot(direction, gram)
+        # Both are zero for a batch or a coil without signal.
+        step = energy / xp.where(curvature == 0, 1, curvature)
+        image += step * direction
+        residual -= step * gram
 
-        beta = xp.dot(
-            grad_new.flatten(), (grad_new.flatten() - grad.flatten())
-        ) / xp.dot(grad.flatten(), grad.flatten())
-        beta = max(0, beta)  # Polak-Ribiere formula is used to compute the beta
-        velocity = grad_new + beta * velocity
-
-        image = image - velocity / lipschitz_cst
-        grad = grad_new
+        old_energy = energy
+        energy = _batched_vdot(residual, residual)
+        direction *= energy / xp.where(old_energy == 0, 1, old_energy)
+        direction += residual
         if callback:
             callbacks_results.append(
                 callback(
