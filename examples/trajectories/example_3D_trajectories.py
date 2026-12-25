@@ -220,6 +220,97 @@ show_trajectory(trajectory, figure_size=figure_size, one_shot=one_shot)
 
 
 # %%
+# AZTEK radial
+# -------------------
+#
+# A 3D radial pattern designed for dynamic acquisitions.
+#
+# The radial shots are oriented along arcs over the k-space sphere,
+# with polar positions spread by golden ratio increments between
+# arcs. The arcs are then shuffled and the shots interleaved to provide
+# a quasi-uniform coverage of the k-space at any time of the acquisition.
+#
+# This function reproduces the proposition from [Bou+20]_ and its
+# reference implementation, with in addition the option to switch
+# between center-out and in-out radial shots.
+#
+# Arguments:
+#
+# - ``Nc (int)``: number of individual shots. See 3D radial
+# - ``Ns (int)``: number of samples per shot. See 3D radial
+# - ``twist (float)``: bending of the arcs along the azimuthal angle.
+#   ``(default 1)``
+# - ``shuffle (float)``: transition between consecutive arcs, between
+#   0 and 1. ``(default 1)``
+# - ``speed (int)``: number of extra interleaved passes over the sphere.
+#   ``(default 4)``
+# - ``in_out (bool)``: define whether the shots should travel toward
+#   the center then outside (in-out) or not (center-out).
+#   ``(default False)``. See 3D radial
+#
+
+trajectory = mt.initialize_3D_aztek_radial(Nc, Ns, in_out=in_out)
+show_trajectory(trajectory, figure_size=figure_size, one_shot=one_shot)
+
+
+# %%
+# The parameters of AZTEK mostly change the order in which the shots
+# are acquired rather than the final set of directions. Hence, the
+# following examples only display the first fifth of the shots, as
+# would be acquired over a short time window for dynamic imaging,
+# with a larger number of shots to make the structures visible.
+#
+# ``twist (float)``
+# ~~~~~~~~~~~~~~~~~
+#
+# The twist factor bends the arcs along the azimuthal angle as they
+# progress along the polar angle, from straight meridians (0) to spirals.
+# It also reduces the number of arcs, hence smoothing the transitions
+# between consecutive shots.
+#
+
+Nc_aztek = 5 * Nc
+arguments = [0, 0.5, 1, 3]
+function = lambda x: mt.initialize_3D_aztek_radial(
+    Nc_aztek, Ns, twist=x, speed=0, in_out=in_out
+)[: Nc_aztek // 5]
+show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_size)
+
+
+# %%
+# ``shuffle (float)``
+# ~~~~~~~~~~~~~~~~~~~
+#
+# The shuffle factor controls the transition between consecutive arcs,
+# from jumping to the opposite arc (0) to a golden angle shift (1)
+# favoring a uniform coverage over time.
+#
+
+arguments = [0, 0.3, 0.7, 1]
+function = lambda x: mt.initialize_3D_aztek_radial(
+    Nc_aztek, Ns, shuffle=x, speed=0, in_out=in_out
+)[: Nc_aztek // 5]
+show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_size)
+
+
+# %%
+# ``speed (int)``
+# ~~~~~~~~~~~~~~~
+#
+# The speed factor splits the shots into ``speed + 1`` interleaved
+# passes over the whole sphere, acquired one after another in a golden
+# order. Each pass is a sparse but uniform coverage of the k-space,
+# which trades local continuity between shots for faster coverage.
+#
+
+arguments = [0, 1, 4, 9]
+function = lambda x: mt.initialize_3D_aztek_radial(
+    Nc_aztek, Ns, speed=x, in_out=in_out
+)[: Nc_aztek // 5]
+show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_size)
+
+
+# %%
 # Freeform trajectories
 # =====================
 #
@@ -1190,6 +1281,11 @@ show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_
 #    "A new design and rationale for 3D orthogonally
 #    oversampled k‐space trajectories."
 #    Magnetic resonance in medicine 66, no. 5 (2011): 1303-1311.
+# .. [Bou+20] Boucneau, Tanguy, Brice Fernandez, Florent Besson,
+#    Anne Menini, Florian Wiesinger, Emmanuel Durand,
+#    Caroline Caramella, Luc Darrasse, and Xavier Maître.
+#    "AZTEK: Adaptive zero TE k-space trajectories."
+#    Magnetic Resonance in Medicine 85, no. 2 (2021): 926-935.
 # .. [Bil+15] Bilgic, Berkin, Borjan A. Gagoski, Stephen F. Cauley, Audrey P. Fan,
 #    Jonathan R. Polimeni, P. Ellen Grant, Lawrence L. Wald, and Kawin Setsompop.
 #    "Wave‐CAIPI for highly accelerated 3D imaging."

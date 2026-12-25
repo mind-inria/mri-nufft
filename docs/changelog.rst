@@ -17,6 +17,11 @@ New features
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
+- New 3D radial trajectory :func:`~mrinufft.trajectories.initialize_3D_aztek_radial`
+  reproducing AZTEK (Boucneau et al., 2021) and its reference implementation
+  (:gh:`106`).
+- New tool :func:`~mrinufft.trajectories.orient` to orient any base shot toward a
+  set of directions, such as the end points of any 3D radial trajectory (:gh:`106`).
 
 Improvements
 ^^^^^^^^^^^^

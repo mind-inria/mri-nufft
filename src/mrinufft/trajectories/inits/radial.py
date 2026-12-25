@@ -254,3 +254,197 @@ def initialize_3D_park_radial(
     trajectory = np.swapaxes(trajectory, 0, 1)
     trajectory = trajectory.reshape((Nc, Ns, 3))
     return trajectory
+
+
+def _golden_permutation(n: int, step: float, start: float = 0) -> NDArray:
+    """Order ``n`` indices by golden steps while avoiding repetitions.
+
+    At each iteration, the floating position is moved by ``step`` and
+    rounded down to an index modulo ``n``. When the index was already
+    selected, the closest free index is searched by alternating
+    around it (+1, -1, +2, -2, etc.) and the floating position is
+    shifted accordingly.
+
+    Parameters
+    ----------
+    n : int
+        Number of indices to order.
+    step : float
+        Step between consecutive floating positions.
+    start : float, optional
+        Initial floating position, by default 0.
+
+    Returns
+    -------
+    NDArray
+        Permutation of ``range(n)``.
+    """
+    order = np.zeros(n, dtype=int)
+    selected = np.zeros(n, dtype=bool)
+    position = start
+    for i in range(n):
+        position += step
+        index = int(np.floor(position)) % n
+        counter, increment = 0, 0
+        while selected[index]:
+            counter += 1
+            increment = counter if (counter % 2) else -counter
+            index = (index + increment) % n
+        position += increment
+        if position < 0:
+            position += n
+        order[i] = index
+        selected[index] = True
+    return order
+
+
+def _initialize_aztek_directions(
+    Nc: int, twist: float, shuffle: float, speed: int
+) -> NDArray:
+    """Initialize the AZTEK spoke directions over the unit sphere.
+
+    See `initialize_3D_aztek_radial` for the description of the arguments.
+
+    Returns
+    -------
+    NDArray
+        Unit vectors with shape (Nc, 3), in acquisition order.
+    """
+    golden_ratio_inv = 2 / (1 + np.sqrt(5))
+
+    # Number of arcs along the azimuthal angle, adjusted such that
+    # accumulating golden steps over all arcs is close to an integer
+    N_phi = int(np.ceil(2 * np.sqrt(Nc) / (1 + twist)))
+    N_shift = 1 if N_phi < 26 else 13
+    N_shift += N_phi % 2
+    candidates = N_phi + 2 * np.arange(N_shift) - N_shift + 1
+    accumulations = golden_ratio_inv * candidates
+    decimals = np.concatenate(
+        [np.floor(accumulations), np.ceil(accumulations)]
+    ) - np.tile(accumulations, 2)
+    decimals[np.tile(candidates, 2) < 1] = np.inf  # avoid empty sets of arcs
+    best = np.argmin(np.abs(decimals))  # first minimum, as in the reference
+    N_phi = int(candidates[best % N_shift])
+    golden_ratio_corr = decimals[best] / N_phi
+
+    # Number of polar angles within each arc, and their golden shifts
+    N_thetas = np.diff(np.ceil(np.arange(N_phi + 1) * Nc / N_phi)).astype(int)
+    N_thetas_cumul = np.concatenate([[0], np.cumsum(N_thetas)])
+    shifts = np.zeros(N_phi)
+    shifts[0] = 0.5
+    for i in range(1, N_phi):
+        shifts[i] = shifts[i - 1] + golden_ratio_inv + golden_ratio_corr
+        shifts[i] -= np.floor(shifts[i])
+
+    # Polar & azimuthal angles, twisted along each arc
+    arc_index = np.repeat(np.arange(N_phi), N_thetas)
+    theta_index = np.arange(Nc) - N_thetas_cumul[arc_index]
+    theta = np.arccos(1 - 2 * (theta_index + shifts[arc_index]) / N_thetas[arc_index])
+    phi = (arc_index + twist * N_phi / 4 * np.cos(theta)) * 2 * np.pi / N_phi
+
+    # Shuffle the arcs, and alternate their direction for continuity
+    arc_order = _golden_permutation(
+        N_phi,
+        step=N_phi * (0.5 + shuffle * (golden_ratio_inv - 0.5)),
+        start=-N_phi * (0.5 + shuffle * (golden_ratio_inv - 0.5)),
+    )
+    order = np.concatenate(
+        [
+            np.arange(N_thetas_cumul[a], N_thetas_cumul[a + 1])[:: 1 - 2 * (i % 2)]
+            for i, a in enumerate(arc_order)
+        ]
+    )
+    theta, phi = theta[order], phi[order]
+
+    # Interleave the spokes into (speed + 1) golden-ordered passes
+    nb_passes = speed + 1
+    pass_order = _golden_permutation(nb_passes, step=nb_passes * golden_ratio_inv)
+    remainder = Nc % nb_passes
+    pass_corr = np.sum(pass_order[None, :remainder] < pass_order[:, None], axis=-1)
+    passes = np.arange(Nc) % nb_passes
+    destination = (
+        np.arange(Nc) // nb_passes
+        + pass_order[passes] * (Nc // nb_passes)
+        + pass_corr[passes]
+    )
+
+    directions = np.zeros((Nc, 3))
+    directions[destination, 0] = np.sin(theta) * np.cos(phi)
+    directions[destination, 1] = np.sin(theta) * np.sin(phi)
+    directions[destination, 2] = np.cos(theta)
+    return directions
+
+
+def initialize_3D_aztek_radial(
+    Nc: int,
+    Ns: int,
+    twist: float = 1,
+    shuffle: float = 1,
+    speed: int = 4,
+    in_out: bool = False,
+) -> NDArray:
+    """Initialize 3D radial trajectories with AZTEK structure.
+
+    The radial shots are oriented along arcs over the k-space sphere,
+    with polar positions spread by golden ratio increments between
+    arcs. The arcs are then shuffled and the shots interleaved to provide
+    a quasi-uniform coverage of the k-space at any time of the acquisition,
+    which makes it adapted to dynamic and retrospectively gated imaging.
+
+    This function reproduces the proposition from [Bou+20]_ and its
+    reference implementation (https://github.com/BioMaps-MRI/AZTEK),
+    with in addition the option to switch between center-out
+    and in-out radial shots.
+
+    Parameters
+    ----------
+    Nc : int
+        Number of shots
+    Ns : int
+        Number of samples per shot
+    twist : float, optional
+        Twist factor bending the arcs along the azimuthal angle as they
+        progress along the polar angle. Increasing it reduces the number
+        of arcs and smooths the transitions between consecutive
+        shots, by default 1.
+    shuffle : float, optional
+        Shuffle factor between 0 and 1 controlling the transition between
+        consecutive arcs, from the opposite arc (0) to a golden
+        angle shift (1) favoring a uniform coverage over time,
+        by default 1.
+    speed : int, optional
+        Speed factor defining the number of extra interleaved passes
+        over the sphere, such that ``speed + 1`` partial yet uniform
+        coverages are acquired consecutively. 0 means the arcs are
+        acquired continuously, by default 4.
+    in_out : bool, optional
+        Whether the curves are going in-and-out or start from the center,
+        by default False
+
+    Returns
+    -------
+    NDArray
+        3D AZTEK radial trajectory
+
+    Raises
+    ------
+    ValueError
+        If ``speed`` is negative or ``twist`` is not larger than -1.
+
+    References
+    ----------
+    .. [Bou+20] Boucneau, Tanguy, Brice Fernandez, Florent Besson,
+       Anne Menini, Florian Wiesinger, Emmanuel Durand,
+       Caroline Caramella, Luc Darrasse, and Xavier Maître.
+       "AZTEK: Adaptive zero TE k-space trajectories."
+       Magnetic Resonance in Medicine 85, no. 2 (2021): 926-935.
+    """
+    if int(speed) != speed or speed < 0:
+        raise ValueError(f"`speed` should be a non-negative integer, got {speed}.")
+    if twist <= -1:
+        raise ValueError(f"`twist` should be larger than -1, got {twist}.")
+
+    points = _initialize_aztek_directions(Nc, twist, shuffle, int(speed))
+    trajectory = np.linspace(-points * in_out, points, Ns)
+    trajectory = np.swapaxes(trajectory, 0, 1)
+    return KMAX * trajectory

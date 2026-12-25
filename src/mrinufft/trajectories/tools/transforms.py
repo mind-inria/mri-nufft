@@ -154,13 +154,6 @@ def precess(
     if partition not in ["polar", "axial"]:
         raise NotImplementedError(f"Unknown partition type: {partition}")
 
-    # Check dimensionality and initialize output
-    Nc, Ns = trajectory.shape[:2]
-    if trajectory.shape[-1] == 2:
-        trajectory = np.concatenate([trajectory, np.zeros((Nc, Ns, 1))], axis=-1)
-    trajectory = trajectory.reshape((Nc * Ns, 3))
-    new_trajectory = np.zeros((nb_rotations, Nc * Ns, 3))
-
     # Determine direction vectors on a sphere
     vectors = np.zeros((nb_rotations, 3))
     phi = initialize_tilt(tilt, nb_rotations) * np.arange(nb_rotations)
@@ -171,22 +164,96 @@ def precess(
     vectors[:, 0] = np.cos(phi) * radius
     vectors[:, 1] = np.sin(phi) * radius
 
+    return orient(trajectory, vectors, axis=axis)
+
+
+def orient(
+    trajectory: NDArray,
+    directions: NDArray,
+    axis: int | NDArray | None = None,
+) -> NDArray:
+    """Orient a trajectory toward each of the provided directions.
+
+    The provided ``trajectory``, typically a single base shot such as
+    a radial spoke, a cone or a Seiffert spiral, is duplicated and rotated
+    such that its reference ``axis`` is aligned with each of the
+    ``directions``. It generalizes the strategy used by 3D radial
+    trajectories (e.g. Wong, Park, golden means, phyllotaxis or AZTEK)
+    to any kind of shot, by using the shots end points of those
+    trajectories as directions over the k-space sphere.
+
+    The rotations rely on Rodrigues' formula through
+    `mrinufft.trajectories.maths.Rv`, such that the rotation around
+    the reference axis is deterministic and chosen as the smallest
+    rotation aligning both vectors.
+
+    Parameters
+    ----------
+    trajectory : NDArray
+        Trajectory in 2D or 3D to orient, with shape (Nc, Ns, 2|3).
+    directions : NDArray
+        Directions over the k-space sphere, with shape (Nd, 3). Each
+        direction is automatically normalized, which means that for
+        example the last samples of a 3D radial trajectory
+        (``radial_trajectory[:, -1]``) can be provided directly.
+    axis : int, NDArray, optional
+        Axis selected for alignment reference when rotating
+        the trajectory, generally corresponding to the shot direction
+        for single shot ``trajectory`` inputs. It can either be an integer
+        for one of the three k-space axes, or directly a 3D array.
+        The default behavior when `None` is to select the last coordinate
+        of the first shot as the axis, by default `None`.
+
+    Returns
+    -------
+    NDArray
+        Oriented trajectory with shape (Nd * Nc, Ns, 3), where
+        the Nc shots oriented toward one direction are contiguous.
+
+    Raises
+    ------
+    ValueError
+        If ``directions`` does not have shape (Nd, 3) or contains null vectors.
+    """
+    directions = np.asarray(directions, dtype=float)
+    if directions.ndim != 2 or directions.shape[-1] != 3:
+        raise ValueError(
+            f"`directions` should have shape (Nd, 3), got {directions.shape}."
+        )
+    norms = nl.norm(directions, axis=-1, keepdims=True)
+    if np.any(norms == 0):
+        raise ValueError("`directions` should not contain null vectors.")
+    directions = directions / norms
+
+    # Check dimensionality and initialize output
+    Nc, Ns = trajectory.shape[:2]
+    if trajectory.shape[-1] == 2:
+        trajectory = np.concatenate([trajectory, np.zeros((Nc, Ns, 1))], axis=-1)
+    trajectory = trajectory.reshape((Nc * Ns, 3))
+    new_trajectory = np.zeros((directions.shape[0], Nc * Ns, 3))
+
     # Select rotation axis when axis is not already a vector
     if axis is None:
         axis_vector = np.copy(trajectory[Ns - 1])
-        axis_vector /= np.linalg.norm(axis_vector)
-    elif isinstance(axis, int):
+    elif isinstance(axis, int | np.integer):
         axis_vector = np.zeros(3)
         axis_vector[axis] = 1
     else:
-        axis_vector = axis
+        axis_vector = np.asarray(axis, dtype=float)
+    axis_norm = nl.norm(axis_vector)
+    if not np.isfinite(axis_norm) or axis_norm == 0:
+        raise ValueError(
+            "`axis` must be a finite, non-zero vector; specify it explicitly "
+            "if the first shot ends at the origin."
+        )
+    axis_vector = axis_vector / axis_norm
 
     # Rotate initial trajectory
-    for i in np.arange(nb_rotations):
-        rotation = Rv(axis_vector, vectors[i], normalize=False).T
+    for i, direction in enumerate(directions):
+        rotation = Rv(axis_vector, direction, normalize=False).T
         new_trajectory[i] = trajectory @ rotation
 
-    return new_trajectory.reshape((nb_rotations * Nc, Ns, 3))
+    return new_trajectory.reshape((directions.shape[0] * Nc, Ns, 3))
 
 
 def conify(
