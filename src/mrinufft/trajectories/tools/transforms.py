@@ -183,7 +183,7 @@ def precess(
 
     # Rotate initial trajectory
     for i in np.arange(nb_rotations):
-        rotation = Rv(axis_vector, vectors[i], normalize=False).T
+        rotation = Rv(axis_vector, vectors[i]).T
         new_trajectory[i] = trajectory @ rotation
 
     return new_trajectory.reshape((nb_rotations * Nc, Ns, 3))
