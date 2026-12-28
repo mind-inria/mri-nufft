@@ -45,7 +45,8 @@ Improvements
   now relative to the initial gradient, and it starts from ``x0`` without ``x_init``,
   as documented (:gh:`464`).
 - :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` keep their scalars
-  on the host: small problems on the GPU are faster (:gh:`465`).
+  on the host, and compute their norms with the whole GPU: small problems and large
+  volumes are faster on the GPU (:gh:`465`).
 
 Fixes
 ^^^^^

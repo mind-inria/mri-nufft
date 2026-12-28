@@ -82,9 +82,17 @@ def _norm_batched_np(x: NDArray) -> NDArray:
 
 if CUPY_AVAILABLE:
     import cupy as cp
+    from cupy import cublas
 
     def _norm_batched_cp(x: NDArray) -> NDArray:
-        return cp.linalg.norm(x.reshape(x.shape[0], -1), axis=-1)
+        # Not cp.linalg.norm(..., axis=-1): it reduces each batch with a single block
+        # of threads, which is up to 30 times slower on large volumes.
+        norms = cp.empty(x.shape[0], dtype=x.real.dtype)
+        # cublas.nrm2 ignores the strides of its input.
+        x = cp.ascontiguousarray(x.reshape(x.shape[0], -1))
+        for i, batch in enumerate(x):
+            cublas.nrm2(batch, out=norms[i])
+        return norms
 
 
 def _norm_batched_host(x: NDArray) -> NDArray:

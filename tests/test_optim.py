@@ -6,6 +6,7 @@ from pytest import fixture, mark
 
 from mrinufft import get_operator
 from mrinufft.extras import cg, get_optimizer
+from mrinufft.extras.optim import loss_l2_reg
 
 from helpers import (
     from_interface,
@@ -101,3 +102,22 @@ def test_batched_solvers(backend, array_interface, damp, optim):
     x, expected = (from_interface(a, array_interface) for a in (x, expected))
     for x_, expected_ in zip(x, expected, strict=True):
         npt.assert_allclose(x_, expected_, atol=1e-3 * abs(expected_).max())
+
+
+@mark.parametrize("backend", param_backends("finufft", "cufinufft"))
+@parametrize_array_interface("numpy", "cupy")
+def test_loss_strided_image(backend, array_interface):
+    """The loss does not depend on the memory layout of the image."""
+    samples = np.random.default_rng(0).uniform(-0.5, 0.5, (50, 2)).astype(np.float32)
+    operator = get_operator(backend)(
+        samples, SHAPE, n_coils=N_COILS, smaps=random_smaps(N_COILS, SHAPE)
+    )
+    image = np.arange(2 * np.prod(SHAPE), dtype=np.complex64).reshape(*SHAPE, 2)
+    kspace = to_interface(np.zeros((N_COILS, 50), np.complex64), array_interface)
+    strided = to_interface(image, array_interface)[..., 0]
+    expected = loss_l2_reg(strided.copy(), operator, kspace, damp=100.0)
+    npt.assert_allclose(
+        float(loss_l2_reg(strided, operator, kspace, damp=100.0)),
+        float(expected),
+        rtol=1e-5,
+    )
