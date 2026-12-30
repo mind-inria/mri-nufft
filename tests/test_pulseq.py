@@ -138,12 +138,3 @@ def test_pulseq_hardware_limits(acq, physical_shots):
     trajectory = normalize_trajectory(100 * physical_shots, acq)
     with pytest.raises((ValueError, RuntimeError)):
         pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq)
-
-
-def test_pulseq_flip_angle_in_degrees(acq, physical_shots):
-    pytest.importorskip("pypulseq")
-    trajectory = normalize_trajectory(physical_shots, acq)
-    seq = pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq)
-    rf = seq.get_block(1).rf
-    turns = np.sum(np.abs(rf.signal[:-1]) * np.diff(rf.t))
-    np.testing.assert_allclose(360 * turns, 10, rtol=1e-2)

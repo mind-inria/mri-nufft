@@ -320,9 +320,7 @@ def pulseq_gre(
     seq = pp.Sequence(system=system)
 
     if rf_pulse is None and FA is not None:
-        rf_pulse = pp.make_block_pulse(
-            flip_angle=np.deg2rad(FA), system=system, use="excitation"
-        )
+        rf_pulse = pp.make_block_pulse(flip_angle=FA, system=system, use="excitation")
     elif rf_pulse is not None and FA is not None:
         raise ValueError(
             "Cannot specify both `rf_pulse` and `FA`. Please provide only one."

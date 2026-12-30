@@ -77,8 +77,6 @@ Fixes
 - :func:`~mrinufft.io.pulseq_gre` wrote the gradients in T/m instead of Hz/m, making
   them smaller by a factor gamma. Trajectories exceeding the hardware limits now raise
   an error (:gh:`441`).
-- :func:`~mrinufft.io.pulseq_gre` used the flip angle ``FA`` in radians instead of
-  degrees (:gh:`441`).
 
 1.7.0 (2026-12-03)
 ------------------
