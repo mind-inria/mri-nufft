@@ -202,7 +202,10 @@ def orient(
         for single shot ``trajectory`` inputs. It can either be an integer
         for one of the three k-space axes, or directly a 3D array.
         The default behavior when `None` is to select the last coordinate
-        of the first shot as the axis, by default `None`.
+        of the first shot as the axis, by default `None`. The axis should be
+        given explicitly for shots that do not end on their own axis, such as
+        3D cones ending on the side of the cone, as they would otherwise be
+        tilted away from the ``directions``.
 
     Returns
     -------
@@ -213,7 +216,8 @@ def orient(
     Raises
     ------
     ValueError
-        If ``directions`` does not have shape (Nd, 3) or contains null vectors.
+        If ``directions`` does not have shape (Nd, 3), or if ``directions``
+        or ``axis`` contain null or non-finite vectors.
     """
     directions = np.asarray(directions, dtype=float)
     if directions.ndim != 2 or directions.shape[-1] != 3:
@@ -221,8 +225,8 @@ def orient(
             f"`directions` should have shape (Nd, 3), got {directions.shape}."
         )
     norms = nl.norm(directions, axis=-1, keepdims=True)
-    if np.any(norms == 0):
-        raise ValueError("`directions` should not contain null vectors.")
+    if not np.all(np.isfinite(norms)) or np.any(norms == 0):
+        raise ValueError("`directions` should only contain finite, non-zero vectors.")
     directions = directions / norms
 
     # Check dimensionality and initialize output

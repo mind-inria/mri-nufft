@@ -262,8 +262,10 @@ def _golden_permutation(n: int, step: float, start: float = 0) -> NDArray:
     At each iteration, the floating position is moved by ``step`` and
     rounded down to an index modulo ``n``. When the index was already
     selected, the closest free index is searched by alternating
-    around it (+1, -1, +2, -2, etc.) and the floating position is
-    shifted accordingly.
+    around it (+1, -1, +2, -2, etc.). The floating position is then
+    shifted by the last hop of that search only (e.g. +3 when going from
+    -1 to +2), and not by the distance to the chosen index, as in
+    the AZTEK reference implementation.
 
     Parameters
     ----------
@@ -299,7 +301,7 @@ def _golden_permutation(n: int, step: float, start: float = 0) -> NDArray:
 
 
 def _initialize_aztek_directions(
-    Nc: int, twist: float, shuffle: float, speed: int
+    Nc: int, twist: float, shuffle: float, speed: int, in_out: bool = False
 ) -> NDArray:
     """Initialize the AZTEK spoke directions over the unit sphere.
 
@@ -313,10 +315,13 @@ def _initialize_aztek_directions(
     golden_ratio_inv = 2 / (1 + np.sqrt(5))
 
     # Number of arcs along the azimuthal angle, adjusted such that
-    # accumulating golden steps over all arcs is close to an integer
-    N_phi = int(np.ceil(2 * np.sqrt(Nc) / (1 + twist)))
+    # accumulating golden steps over all arcs is close to an integer.
+    # The number of arcs is even for center-out shots, and odd for in-out
+    # shots such that the arcs of the -k ends are midway between the +k ones
+    N_phi = np.sqrt(2 * Nc) if in_out else 2 * np.sqrt(Nc)
+    N_phi = int(np.ceil(N_phi / (1 + twist)))
     N_shift = 1 if N_phi < 26 else 13
-    N_shift += N_phi % 2
+    N_shift += (N_phi + in_out) % 2
     candidates = N_phi + 2 * np.arange(N_shift) - N_shift + 1
     accumulations = golden_ratio_inv * candidates
     decimals = np.concatenate(
@@ -336,11 +341,13 @@ def _initialize_aztek_directions(
         shifts[i] = shifts[i - 1] + golden_ratio_inv + golden_ratio_corr
         shifts[i] -= np.floor(shifts[i])
 
-    # Polar & azimuthal angles, twisted along each arc
+    # Polar & azimuthal angles, twisted along each arc. The twist is mirrored
+    # between hemispheres for in-out shots, so that both ends follow the same arcs
     arc_index = np.repeat(np.arange(N_phi), N_thetas)
     theta_index = np.arange(Nc) - N_thetas_cumul[arc_index]
     theta = np.arccos(1 - 2 * (theta_index + shifts[arc_index]) / N_thetas[arc_index])
-    phi = (arc_index + twist * N_phi / 4 * np.cos(theta)) * 2 * np.pi / N_phi
+    twist_position = np.abs(np.cos(theta)) if in_out else np.cos(theta)
+    phi = (arc_index + twist * N_phi / 4 * twist_position) * 2 * np.pi / N_phi
 
     # Shuffle the arcs, and alternate their direction for continuity
     arc_order = _golden_permutation(
@@ -396,6 +403,11 @@ def initialize_3D_aztek_radial(
     with in addition the option to switch between center-out
     and in-out radial shots.
 
+    The in-out version is not part of the original proposition. The twist
+    is mirrored between both hemispheres and the number of arcs is odd, such
+    that the arcs drawn by the starting points of the shots fall midway between
+    those drawn by their end points, instead of overlapping with them.
+
     Parameters
     ----------
     Nc : int
@@ -419,7 +431,7 @@ def initialize_3D_aztek_radial(
         acquired continuously, by default 4.
     in_out : bool, optional
         Whether the curves are going in-and-out or start from the center,
-        by default False
+        by default False. The arcs are adapted when `True`, see above.
 
     Returns
     -------
@@ -429,7 +441,8 @@ def initialize_3D_aztek_radial(
     Raises
     ------
     ValueError
-        If ``speed`` is negative or ``twist`` is not larger than -1.
+        If ``speed`` is not a non-negative integer, ``twist`` is not larger
+        than -1, or ``shuffle`` is not between 0 and 1.
 
     References
     ----------
@@ -443,8 +456,10 @@ def initialize_3D_aztek_radial(
         raise ValueError(f"`speed` should be a non-negative integer, got {speed}.")
     if twist <= -1:
         raise ValueError(f"`twist` should be larger than -1, got {twist}.")
+    if not 0 <= shuffle <= 1:
+        raise ValueError(f"`shuffle` should be between 0 and 1, got {shuffle}.")
 
-    points = _initialize_aztek_directions(Nc, twist, shuffle, int(speed))
+    points = _initialize_aztek_directions(Nc, twist, shuffle, int(speed), in_out)
     trajectory = np.linspace(-points * in_out, points, Ns)
     trajectory = np.swapaxes(trajectory, 0, 1)
     return KMAX * trajectory

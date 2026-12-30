@@ -232,7 +232,8 @@ show_trajectory(trajectory, figure_size=figure_size, one_shot=one_shot)
 #
 # This function reproduces the proposition from [Bou+20]_ and its
 # reference implementation, with in addition the option to switch
-# between center-out and in-out radial shots.
+# between center-out and in-out radial shots. The arcs are adapted in
+# the in-out case to avoid overlaps between both ends of the shots.
 #
 # Arguments:
 #
@@ -254,9 +255,9 @@ show_trajectory(trajectory, figure_size=figure_size, one_shot=one_shot)
 
 
 # %%
-# The parameters of AZTEK mostly change the order in which the shots
-# are acquired rather than the final set of directions. Hence, the
-# following examples only display the first fifth of the shots, as
+# The ``twist`` changes the directions of the shots, while ``shuffle``
+# and ``speed`` only change the order in which they are acquired. Hence,
+# the following examples only display the first fifth of the shots, as
 # would be acquired over a short time window for dynamic imaging,
 # with a larger number of shots to make the structures visible.
 #

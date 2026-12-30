@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from pytest import fixture
+from scipy.spatial import cKDTree
 from mrinufft.trajectories.inits.wave_caipi import initialize_3D_wave_caipi
 from mrinufft.trajectories.projection import project_trajectory
 from mrinufft.trajectories.utils import (
@@ -152,7 +153,31 @@ def test_aztek_radial_shape_and_bounds(in_out):
     np.testing.assert_allclose(traj[:, 0], -traj[:, -1] if in_out else 0)
 
 
-@pytest.mark.parametrize("kwargs", [{"speed": -1}, {"speed": 1.5}, {"twist": -1}])
+@pytest.mark.parametrize("Nc", [50, 233, 1000, 5001])
+@pytest.mark.parametrize("twist", [0, 0.5, 1, 3])
+def test_aztek_in_out_ends_do_not_overlap(Nc, twist):
+    """Both ends of the in-out spokes are spread over the sphere."""
+    from mrinufft.trajectories import initialize_3D_aztek_radial
+    from mrinufft.trajectories.utils import KMAX
+
+    traj = initialize_3D_aztek_radial(Nc, 2, twist=twist, in_out=True) / KMAX
+    ends = np.concatenate([traj[:, 0], traj[:, -1]])
+    distances, _ = cKDTree(ends).query(ends, k=2)
+    spacing = np.sqrt(4 * np.pi / len(ends))  # average distance between ends
+    assert np.min(distances[:, 1]) > 0.05 * spacing
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"speed": -1},
+        {"speed": 1.5},
+        {"twist": -1},
+        {"shuffle": -0.1},
+        {"shuffle": 1.1},
+        {"shuffle": np.nan},
+    ],
+)
 def test_aztek_invalid_parameters(kwargs):
     from mrinufft.trajectories import initialize_3D_aztek_radial
 
@@ -202,6 +227,12 @@ def test_orient_2D_input_and_errors():
         orient(spiral, np.ones((4, 2)))
     with pytest.raises(ValueError):
         orient(spiral, np.zeros((1, 3)))
+    for value in [np.nan, np.inf]:
+        with pytest.raises(ValueError):
+            orient(spiral, [[0, 0, 1], [value, 0, 1]])
+    for axis in [np.zeros(3), np.array([np.nan, 0, 1])]:
+        with pytest.raises(ValueError):
+            orient(spiral, np.eye(3), axis=axis)
 
 
 def test_precess_unchanged_by_orient_refactor():

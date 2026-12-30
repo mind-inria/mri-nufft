@@ -689,9 +689,13 @@ show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_
 #   direction for single shot ``trajectory`` inputs. See ``precess``.
 #   ``(default None)``
 #
+# Note that the 3D cone used below points toward the :math:`k_x`-axis but
+# ends on its side, so ``axis=0`` is required to align the cone itself
+# rather than its last sample.
+#
 
 directions = mt.initialize_3D_aztek_radial(Nc, 2, in_out=in_out)[:, -1]
-trajectory = mt.orient(single_trajectories["3D Cones"], directions)
+trajectory = mt.orient(single_trajectories["3D Cones"], directions, axis=0)
 show_trajectory(trajectory, figure_size=figure_size, one_shot=one_shot)
 
 # %%
@@ -707,7 +711,7 @@ radial_directions = {
 }
 arguments = list(radial_directions)
 function = lambda x: mt.orient(
-    single_trajectories["3D Cones"], radial_directions[x][:, -1]
+    single_trajectories["3D Cones"], radial_directions[x][:, -1], axis=0
 )
 show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_size)
 
