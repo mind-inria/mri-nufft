@@ -101,7 +101,6 @@ def get_gridded_trajectory(
             density=dcomp,
             upsampfac=osf,
             spreadinterponly=1,
-            spread_kerevalmeth=0,
         )
     elif backend == "cufinufft":
         gridder = get_operator(backend)(

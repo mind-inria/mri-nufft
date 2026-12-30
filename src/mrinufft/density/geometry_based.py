@@ -198,42 +198,17 @@ def cell_count(traj, shape, osf=1.0):
         array of shape (M,) containing the density compensation weights.
 
     """
-    bins = [np.linspace(-0.5, 0.5, int(osf * s) + 1) for s in shape]
-
-    h, edges = np.histogramdd(traj, bins)
-    if len(shape) == 2:
-        hsum = [np.sum(h, axis=1).astype(int), np.sum(h, axis=0).astype(int)]
-    else:
-        hsum = [
-            np.sum(h, axis=(1, 2)).astype(int),
-            np.sum(h, axis=(0, 2)).astype(int),
-            np.sum(h, axis=(0, 1)).astype(int),
-        ]
-
-    # indices of ascending coordinate in each dimension.
-    locs_sorted = [np.argsort(traj[:, i]) for i in range(len(shape))]
-
-    weights = np.ones(len(traj))
-    set_xyz = [[], [], []]
-    for i in range(len(hsum)):
-        ind = 0
-        for binsize in hsum[i]:
-            s = set(locs_sorted[i][ind : ind + binsize])
-            if s:
-                set_xyz[i].append(s)
-            ind += binsize
-
-    for sx in set_xyz[0]:
-        for sy in set_xyz[1]:
-            sxy = sx.intersection(sy)
-            if not sxy:
-                continue
-            if len(shape) == 2:
-                weights[list(sxy)] = len(sxy)
-                continue
-            for sz in set_xyz[2]:
-                sxyz = sxy.intersection(sz)
-                if sxyz:
-                    weights[list(sxyz)] = len(sxyz)
-
-    return _normalize_weights(weights)
+    grid = [int(osf * s) for s in shape]
+    # Index of the cell of each sample along each dimension.
+    cells = [
+        np.clip(
+            np.searchsorted(np.linspace(-0.5, 0.5, n + 1), traj[:, i], "right") - 1,
+            0,
+            n - 1,
+        )
+        for i, n in enumerate(grid)
+    ]
+    _, inverse, counts = np.unique(
+        np.ravel_multi_index(cells, grid), return_inverse=True, return_counts=True
+    )
+    return _normalize_weights(counts[inverse].astype(float))

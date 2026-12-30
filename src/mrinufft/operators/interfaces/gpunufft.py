@@ -656,6 +656,8 @@ class MRIGpuNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         density: np.ndarray
             The density for the Fourier Operator.
         """
+        if new_density is not None:
+            new_density = auto_cast(new_density, self.dtype)
         self._density = new_density
         if hasattr(self, "raw_op"):  # edge case for init
             self.raw_op.set_pts(

@@ -5,8 +5,10 @@ and adjoint operations for Cartesian MRI reconstruction.
 """
 
 from __future__ import annotations
+from functools import cached_property
 from typing import Literal
 
+import numpy as np
 from numpy.typing import NDArray
 
 from mrinufft._array_compat import _to_interface, get_array_module, with_numpy_cupy
@@ -80,6 +82,10 @@ class MRICartesianOperator(FourierOperatorSimple):
     backend = "cartesian"
     available = True
 
+    op = with_numpy_cupy(FourierOperatorSimple.op)
+    adj_op = with_numpy_cupy(FourierOperatorSimple.adj_op)
+    data_consistency = with_numpy_cupy(FourierOperatorSimple.data_consistency)
+
     def __init__(
         self,
         mask: NDArray,
@@ -109,22 +115,30 @@ class MRICartesianOperator(FourierOperatorSimple):
             n_coils=n_coils,
             n_batchs=n_batchs,
             n_trans=n_trans,
+            smaps=smaps,
             raw_op=RawMRICartesianOperator(mask, shape),
             squeeze_dims=squeeze_dims,
         )
-        self.op = with_numpy_cupy(self.op)
-        self.adj_op = with_numpy_cupy(self.adj_op)
-        self.data_consistency = with_numpy_cupy(self.data_consistency)
 
     @property
     def mask(self):
         """Mask of the Cartesian sampling pattern."""
         return self.raw_op.mask
 
-    @property
-    def n_samples(self):
+    @cached_property
+    def n_samples(self) -> int:
         """Number of samples in the Cartesian sampling pattern."""
-        return sum(self.mask.flatten())  # count non-zeros element in the mask
+        return int(get_array_module(self.mask).count_nonzero(self.mask))
+
+    @cached_property
+    def norm_factor(self) -> float:
+        """Normalization factor of the operator.
+
+        The orthonormal FFT of the raw operator already divides by
+        ``sqrt(prod(shape))``: only the ``sqrt(2**ndim)`` of the NUFFT convention
+        remains to apply.
+        """
+        return float(np.sqrt(2 ** len(self.shape)))
 
     def compute_density(self, method=None):
         """Density is not supported for Cartesian Operator."""

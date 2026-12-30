@@ -15,6 +15,64 @@ Unreleased
 Breaking changes
 ^^^^^^^^^^^^^^^^
 
+- The ``damp`` of :func:`~mrinufft.extras.cg` is squared in the regularization, as
+  with ``lsqr`` and ``lsmr``: the same value now gives the same solution with the
+  three solvers. Pass ``sqrt(damp)`` to keep the previous one (:gh:`464`).
+
+New features
+^^^^^^^^^^^^
+
+- The ``mlx-nufft`` backend supports autodiff with respect to the data and the
+  trajectory, as ``finufft`` does (:gh:`447`).
+- PyGROG geometric ``grog`` backend, installed with the ``grog`` extra (:gh:`371`).
+
+Improvements
+^^^^^^^^^^^^
+
+- The ``mlx-nufft`` extra accepts every ``0.3.x`` release of mlx-nufft from
+  0.3.3 instead of exactly 0.3.3 (:gh:`447`).
+- The default number of ``"svd"`` off-resonance interpolators follows the rank of the
+  phase term, instead of up to 10 times more. The corrected operators are faster and
+  need less memory, with the same accuracy (:gh:`463`).
+- :func:`~mrinufft.density.cell_count` is about 30 times faster on large 3D
+  trajectories (:gh:`468`).
+- On the CPU, the FFTs of the Toeplitz Gram operator and of the ``stacked`` backend
+  use several threads: ``OMP_NUM_THREADS``, or all the available cores. The
+  ``stacked`` backend also needs less memory (:gh:`466`).
+- The gradient with respect to the trajectory needs less memory: it does not store the
+  position of every voxel anymore (:gh:`467`).
+- :func:`~mrinufft.extras.cg` uses the optimal step sizes of the linear conjugate
+  gradient instead of a fixed one, and converges as fast as ``lsqr``. Its ``tol`` is
+  now relative to the initial gradient, and it starts from ``x0`` without ``x_init``,
+  as documented (:gh:`464`).
+
+Fixes
+^^^^^
+
+- Siemens raw data shifts are returned in the logical read, phase and slice axes
+  for reconstruction, instead of the patient Sag, Cor and Tra axes.
+- The ``"svd"`` off-resonance interpolators computed on the GPU, from a field map
+  on the GPU, were wrong with the default number of interpolators (:gh:`455`).
+- The ``cartesian`` operator has the same scale as the NUFFT backends: its outputs
+  were too small by a factor ``sqrt(prod(shape))`` (:gh:`448`).
+- The ``cartesian`` operator ignored its ``smaps`` (:gh:`459`).
+- The CPU operators and the ``cartesian`` operator are freed as soon as they are
+  deleted, and the methods of a copied operator no longer use the original one
+  (:gh:`469`).
+- The density is cast to the precision of the operator. ``finufft`` and ``ducc0``
+  failed with single precision samples and a double precision density, as given by
+  ``voronoi``, ``cell_count`` and ``radial`` (:gh:`460`).
+- ``adj_op`` of the ``stacked`` backend without smaps returned double precision images
+  for single precision data (:gh:`466`).
+- The gradient with respect to the trajectory was computed half a voxel off along the
+  dimensions of odd size (:gh:`467`).
+
+1.7.0 (2026-12-03)
+------------------
+
+Breaking changes
+^^^^^^^^^^^^^^^^
+
 - The default ``n_bins`` of :func:`~mrinufft.extras.compute_svd_coefficients`,
   :func:`~mrinufft.extras.compute_mti_coefficients` and
   :func:`~mrinufft.extras.compute_mfi_coefficients` changed from ``1024`` to
@@ -39,7 +97,6 @@ Deprecations
 New features
 ^^^^^^^^^^^^
 
-- PyGROG geometric ``grog`` backend, installed with the ``grog`` extra (:gh:`371`).
 - Gradient impulse response function (GIRF) correction: ``read_girf``,
   ``read_gradients``, ``compute_girf_interpolators`` and ``apply_girf``, and
   ``read_trajectory(read_pre_post_grad=True)`` to read the gradients outside of
@@ -53,6 +110,11 @@ New features
 - ``write_trajectory(pad_to_multiple_of_4=True)`` pads the gradient waveforms to a
   multiple of four samples (:gh:`423`).
 - The API stability and deprecation policy, and this changelog.
+- :func:`~mrinufft.io.read_trajectory` returns the acquisition metadata of the file
+  as an ``Acquisition`` in ``params["acq"]``, and its parameters can be passed back
+  to :func:`~mrinufft.io.write_trajectory` (:gh:`438`).
+- ``read_trajectory(clip=False)`` keeps the k-space locations exceeding the
+  normalization factor instead of clipping them (:gh:`440`).
 - The package ships its type annotations (``py.typed``). The ``op``, ``adj_op``,
   ``gram_op``, ``data_consistency`` and ``pinv_solver`` methods of the operators
   return the array library they are given (NumPy or PyTorch), and ``get_density``,
@@ -73,6 +135,10 @@ Improvements
 Fixes
 ^^^^^
 
+- The ``finufft`` backend works with finufft 2.6, which raises an error for the
+  tolerances it predicts to be unreachable, such as the default ``eps`` in single
+  precision. They are allowed, as with earlier versions, and finufft warnings are
+  silenced: pass ``showwarn=1`` to the operator to see them (:gh:`426`).
 - ESPIRiT gives accurate sensitivity maps again after the PISCO refactor of 1.6.0,
   and PISCO is warm-started and keeps single precision (:gh:`424`).
 - With a complex (B0 + R2*) field map, the off-resonance histogram keeps the B0
@@ -106,6 +172,12 @@ Fixes
 - ``make_b0map``, ``make_t2smap``, ``get_gridded_trajectory``,
   ``connect_gradient`` and ``min_length_connection`` raise a clear error instead
   of an ``UnboundLocalError`` on unsupported inputs (:gh:`435`).
+- The ``hann``, ``hanning`` and ``hamming`` windows in
+  :func:`~mrinufft.extras.low_frequency` are zeroed outside the threshold
+  radius instead of wrapping periodically (:gh:`443`).
+- The gradient with respect to the field map of the forward operator
+  (``make_autograd(wrt_field_map=True)``) is correct for complex images: it
+  missed the complex conjugate of the image.
 
 1.6.0 (2026-10-29)
 ------------------

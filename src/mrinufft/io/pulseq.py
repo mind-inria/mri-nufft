@@ -283,7 +283,7 @@ def pulseq_gre(
     traj_length = full_grads.shape[1] - skip_start - skip_end + 1
     shot_duration = system.grad_raster_time * traj_length  # in seconds
     adc = pp.make_adc(
-        num_samples=traj_length * system.grad_raster_time // system.adc_raster_time,
+        num_samples=round(shot_duration / system.adc_raster_time),
         system=system,
         # duration=shot_duration,
         dwell=system.adc_raster_time,

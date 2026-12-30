@@ -20,19 +20,29 @@ class RawMlxNufftPlan:
         self.shape = shape
         self.ndim = len(shape)
         self.n_trans = n_trans
-        self.plan = mlx_nufft.Plan(
-            2,
-            shape,
-            n_trans=n_trans,
-            eps=eps,
-            dtype=f"complex{samples.dtype.itemsize * 16}",
-            **kwargs,
-        )
+        self.eps = float(eps)
+        self.dtype = f"complex{samples.dtype.itemsize * 16}"
+        self.plan = self._make_plan(**kwargs)
+        self.grad_plan: mlx_nufft.Plan
         self._set_pts(samples)
 
+    def _make_plan(self, isign=None, **kwargs):
+        return mlx_nufft.Plan(
+            2,
+            self.shape,
+            n_trans=self.n_trans,
+            eps=self.eps,
+            isign=isign,
+            dtype=self.dtype,
+            **kwargs,
+        )
+
     def _set_pts(self, samples, typ=2):
+        pts = (np.asarray(samples[:, i]) for i in range(self.ndim))
         if typ == 2:
-            self.plan.setpts(*(np.asarray(samples[:, i]) for i in range(self.ndim)))
+            self.plan.setpts(*pts)
+        elif typ == "grad":
+            self.grad_plan.setpts(*pts)
 
     def adj_op(self, coeffs_data, grid_data):
         """Type 1 transform. Non Uniform to Uniform."""
@@ -43,14 +53,22 @@ class RawMlxNufftPlan:
         coeffs_data[...] = self.plan.execute(grid_data)
 
     def toggle_grad_traj(self):
-        """Trajectory gradients are not available for mlx-nufft."""
-        raise NotImplementedError("mlx-nufft does not support trajectory gradients.")
+        """Toggle between the gradient trajectory and the plan for type 1 transform."""
+        self.plan, self.grad_plan = self.grad_plan, self.plan
 
 
 class MRIMlxNUFFT(MRIfinufft):
-    """MRI transform operator using mlx-nufft on Apple GPUs."""
+    """MRI transform operator using mlx-nufft on Apple GPUs.
+
+    Autodiff with respect to the data and the trajectory is supported, as with
+    finufft: the trajectory gradient uses a second plan with the opposite sign.
+    """
 
     backend = "mlx-nufft"
     available = MLX_NUFFT_AVAILABLE
-    autograd_available = False
+    autograd_available = True
     raw_plan_class = RawMlxNufftPlan
+
+    def _make_plan_grad(self, **kwargs):
+        self.raw_op.grad_plan = self.raw_op._make_plan(isign=1, **kwargs)
+        self.raw_op._set_pts(typ="grad", samples=self.samples)

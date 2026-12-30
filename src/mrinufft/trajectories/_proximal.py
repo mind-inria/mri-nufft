@@ -106,6 +106,9 @@ class _GradientLinearProjection(ProxOperator):
         An instance of the LinearProjection class to perform the projection
         onto the constraint set. If not provided, the projection will be
         performed without any constraints (i.e., :math:`s^* = z`).
+    offset: NDArray, optional
+        Constant term in the affine kinetic operator ``M @ s + offset``.
+        For trajectory projection, this encodes the prescribed boundary gradients.
 
     ${proj_ref}
     """
@@ -115,10 +118,12 @@ class _GradientLinearProjection(ProxOperator):
         initial_trajectory: NDArray,
         kinetic_op: LinearOperator,
         linear_projector: Callable | None = None,
+        offset: NDArray | None = None,
     ):
         self.M = kinetic_op
         self.c = initial_trajectory
         self.linear_projector = linear_projector
+        self.offset = offset
 
     def get_primal_variables(self, q: NDArray) -> NDArray:
         """Compute the primal variables z = c - M^H q."""
@@ -129,14 +134,16 @@ class _GradientLinearProjection(ProxOperator):
         z = self.get_primal_variables(x)
         s_star = self.linear_projector(z) if self.linear_projector is not None else z
         xp = get_array_module(s_star)
-        return 0.5 * xp.linalg.norm(s_star) ** 2
+        value = 0.5 * xp.linalg.norm(s_star) ** 2
+        return value - xp.dot(self.offset, x) if self.offset is not None else value
 
     def grad(self, x: NDArray) -> NDArray:
         """
         Compute the gradient of the objective function w.r.t q.
 
-        grad F(q) = - M * s_star
+        grad F(q) = - (M * s_star + offset)
         """
         z = self.get_primal_variables(x)
         s_star = self.linear_projector(z) if self.linear_projector is not None else z
-        return -(self.M * s_star).flatten()
+        grad = -(self.M * s_star).flatten()
+        return grad - self.offset if self.offset is not None else grad
