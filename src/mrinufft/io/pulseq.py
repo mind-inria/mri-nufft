@@ -405,17 +405,20 @@ def pulseq_gre(
     # The gradient solvers reach the hardware limits up to their own accuracy, which
     # is around 1e-4 for osqp.
     tolerance = 1 + 1e-3
+    gamma = float(acq.gamma)
+    max_grad = acq.gmax * gamma * tolerance  # Hz/m
+    max_slew = acq.smax * gamma * tolerance  # Hz/m/s
 
     def make_grads(waveform, first, last):
         # Gradients are in T/m, while pypulseq expects Hz/m.
         return [
             pp.make_arbitrary_grad(
                 channel=c,
-                waveform=waveform[:, i] * acq.gamma,
-                first=first[i] * acq.gamma,
-                last=last[i] * acq.gamma,
-                max_grad=system.max_grad * tolerance,
-                max_slew=system.max_slew * tolerance,
+                waveform=waveform[:, i] * gamma,
+                first=first[i] * gamma,
+                last=last[i] * gamma,
+                max_grad=max_grad,
+                max_slew=max_slew,
                 system=system,
             )
             for i, c in enumerate("xyz")

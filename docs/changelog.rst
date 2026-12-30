@@ -70,10 +70,6 @@ Fixes
   for single precision data (:gh:`466`).
 - The gradient with respect to the trajectory was computed half a voxel off along the
   dimensions of odd size (:gh:`467`).
-
-Fixes
-^^^^^
-
 - :func:`~mrinufft.io.pulseq_gre` wrote the gradients in T/m instead of Hz/m, making
   them smaller by a factor gamma. Trajectories exceeding the hardware limits now raise
   an error (:gh:`441`).
