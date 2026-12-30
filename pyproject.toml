@@ -31,7 +31,7 @@ pynufft = ["pynufft"]
 pynufft-cpu = ["pynufft"]
 pynufft-gpu = ["pynufft"]
 
-io = ["turbotwix>=0.2.0", "pypulseq"]
+io = ["turbotwix>=0.2.0", "pypulseq>=1.5.0"]
 extra = ["turbotwix>=0.2.0", "scikit-image", "scikit-learn", "pywavelets", "osqp", "pyproximal"]
 autodiff = ["torch>=2.12.0","torchvision>=0.27.0", "deepinv>=0.4.0"]
 mrpro = ["mrpro"]

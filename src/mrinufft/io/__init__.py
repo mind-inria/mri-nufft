@@ -15,6 +15,7 @@ from mrinufft.io.nsp import (
 from mrinufft.io.pulseq import (
     detect_trajectory_rotations,
     pulseq_gre,
+    pulseq_mprage,
     read_pulseq_traj,
 )
 from mrinufft.io.siemens import (
@@ -33,6 +34,7 @@ __all__ = [
     "discard_frequency_outliers",
     "detect_trajectory_rotations",
     "pulseq_gre",
+    "pulseq_mprage",
     "read_arbgrad_rawdat",
     "read_girf",
     "read_gradients",
