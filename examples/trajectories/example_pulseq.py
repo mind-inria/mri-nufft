@@ -57,3 +57,20 @@ kspace_shots = normalize_trajectory(kspace_shots, acq)
 # %%
 # and we can display the k-space trajectory, loaded from the sequence file.
 display_3D_trajectory(kspace_shots)
+
+# %%
+# Changing TE and TR on the scanner
+# =================================
+#
+# TE and TR are Pulseq *soft delays*: they show up in the interface of the scanner, and
+# can be changed there without creating the sequence again. The delay at the end of
+# each repetition compensates for the changes of TE, such that TR stays the same.
+#
+# The same changes can be done in Python, in seconds:
+
+print("Adjustable timings:", list(seq.soft_delay_hints))
+print(f"Duration with TR = {TR} ms: {seq.duration()[0]:.3f} s")
+seq.apply_soft_delay(TE=45e-3)
+print(f"Duration with a shorter TE: {seq.duration()[0]:.3f} s")
+seq.apply_soft_delay(TR=120e-3)
+print(f"Duration with TR = 120 ms: {seq.duration()[0]:.3f} s")

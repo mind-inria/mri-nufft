@@ -1,4 +1,4 @@
-"""Tests for Pulseq trajectory rotations."""
+"""Tests for Pulseq sequences."""
 
 import logging
 
@@ -6,9 +6,18 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from mrinufft.io import detect_trajectory_rotations, pulseq_gre, read_pulseq_traj
+from mrinufft.io import (
+    detect_trajectory_rotations,
+    pulseq_gre,
+    pulseq_mprage,
+    read_pulseq_traj,
+)
 from mrinufft.trajectories import Acquisition
-from mrinufft.trajectories.utils import normalize_trajectory
+from mrinufft.trajectories.gradients import get_prephasors_and_spoilers
+from mrinufft.trajectories.utils import (
+    convert_trajectory_to_gradients,
+    normalize_trajectory,
+)
 
 
 @pytest.mark.parametrize("ndim", [2, 3])
@@ -93,7 +102,8 @@ def test_pulseq_rotations(tmp_path, acq, physical_shots, ndim, solver):
 
     k_rotated, size_rotated = _read_kspace(rotated, tmp_path, "rotated")
     k_full, size_full = _read_kspace(full, tmp_path, "full")
-    assert size_rotated < size_full / 2
+    # The waveform of the slice-selective pulse is stored in both files in 2D
+    assert size_rotated < 0.6 * size_full
     np.testing.assert_allclose(k_rotated, k_full, atol=0.1)  # 1/m, voxels are > 3
 
 
@@ -119,7 +129,7 @@ def test_pulseq_without_rotation_support(monkeypatch, caplog, acq, physical_shot
     monkeypatch.delattr(pp, "make_rotation", raising=False)
     trajectory = normalize_trajectory(physical_shots, acq)
     with caplog.at_level(logging.INFO, logger="mrinufft.io.pulseq"):
-        seq = pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq)
+        seq = pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq, soft_delays=False)
     assert "does not support the rotation extension" in caplog.text
     assert len(seq.block_events) == 4 * len(trajectory)
 
@@ -128,7 +138,7 @@ def test_nonrotational_pulseq_uses_individual_gradients(acq, physical_shots):
     pytest.importorskip("pypulseq")
     physical_shots[1] *= 0.9
     trajectory = normalize_trajectory(physical_shots, acq)
-    seq = pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq)
+    seq = pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq, soft_delays=False)
     assert len(seq.block_events) == 4 * len(trajectory)
 
 
@@ -138,3 +148,208 @@ def test_pulseq_hardware_limits(acq, physical_shots):
     trajectory = normalize_trajectory(100 * physical_shots, acq)
     with pytest.raises((ValueError, RuntimeError)):
         pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq)
+
+
+def test_pulseq_flip_angle_in_degrees(acq, physical_shots):
+    pytest.importorskip("pypulseq")
+    trajectory = normalize_trajectory(physical_shots, acq)
+    seq = pulseq_gre(trajectory, TR=100, TE=50, FA=10, acq=acq)
+    rf = seq.get_block(1).rf
+    turns = np.sum(np.abs(rf.signal[:-1]) * np.diff(rf.t))
+    np.testing.assert_allclose(360 * turns, 10, rtol=1e-2)
+
+
+GRE = dict(TR=30, TE=9, FA=10)
+MPRAGE = dict(TR=800, TI=300, TE=8, ESP=20, FA=9, shots_per_inversion=4)
+
+
+def _reload(seq, tmp_path):
+    """Write and read a sequence, as only its file is given to the scanner."""
+    pp = pytest.importorskip("pypulseq")
+    path = str(tmp_path / "sequence.seq")
+    seq.write(path)
+    seq = pp.Sequence()
+    seq.read(path)
+    return seq
+
+
+def _get_times(seq):
+    """Get the centers in ms of the RF pulses and of the ADC events."""
+    pp = pytest.importorskip("pypulseq")
+    times = {"inversion": [], "excitation": [], "adc": []}
+    start = 0
+    for index, duration in seq.block_durations.items():
+        block = seq.get_block(index)
+        if (rf := block.rf) is not None:
+            center = rf.delay + pp.calc_rf_center(rf)[0]
+            times[rf.use].append(start + center)
+        if (adc := block.adc) is not None:
+            center = adc.delay + adc.num_samples * adc.dwell / 2
+            times["adc"].append(start + center)
+        start += duration
+    times["end"] = [start]
+    return {name: 1e3 * np.array(values) for name, values in times.items()}
+
+
+def _check_gre_times(seq, TR, TE):
+    times = _get_times(seq)
+    np.testing.assert_allclose(times["adc"] - times["excitation"], TE, atol=0.006)
+    np.testing.assert_allclose(np.diff(times["excitation"]), TR, atol=1e-3)
+    np.testing.assert_allclose(times["end"], TR * len(times["adc"]), atol=1e-3)
+
+
+def _check_mprage_times(seq, TR, TI, TE, ESP, shot_at_ti, length):
+    times = _get_times(seq)
+    np.testing.assert_allclose(times["adc"] - times["excitation"], TE, atol=0.006)
+    np.testing.assert_allclose(np.diff(times["inversion"]), TR, atol=1e-3)
+    np.testing.assert_allclose(times["end"], TR * len(times["inversion"]), atol=1e-3)
+    for i, inversion in enumerate(times["inversion"]):
+        train = times["excitation"][i * length : (i + 1) * length]
+        first = inversion + TI - shot_at_ti * ESP
+        expected = first + ESP * np.arange(len(train))
+        np.testing.assert_allclose(train, expected, atol=0.006)
+
+
+@pytest.fixture(params=[2, 3], ids=["2D", "3D"])
+def trajectory(request, acq, physical_shots):
+    """Shots in 2D or 3D, their number is not a multiple of those per inversion."""
+    return normalize_trajectory(physical_shots[:7], acq)[..., : request.param]
+
+
+@pytest.mark.parametrize("use_rotations", [False, True])
+def test_pulseq_gre_soft_delays(tmp_path, acq, trajectory, use_rotations):
+    """TE and TR can be changed independently in the sequence file."""
+    pytest.importorskip("pypulseq")
+    seq = pulseq_gre(trajectory, acq=acq, use_rotations=use_rotations, **GRE)
+    assert seq.check_timing()[0]
+    _check_gre_times(seq, TR=30, TE=9)
+    seq = _reload(seq, tmp_path)
+    _check_gre_times(seq, TR=30, TE=9)
+    seq.apply_soft_delay(TE=10e-3)
+    _check_gre_times(seq, TR=30, TE=10)
+    seq.apply_soft_delay(TR=40e-3)
+    _check_gre_times(seq, TR=40, TE=10)
+
+
+@pytest.mark.parametrize("TI_pos, shot_at_ti", [(0, 0), (0.5, 2), (1, 3)])
+def test_pulseq_mprage_soft_delays(tmp_path, acq, trajectory, TI_pos, shot_at_ti):
+    """TE, ESP, TI and TR can be changed independently in the sequence file."""
+    pytest.importorskip("pypulseq")
+    seq = pulseq_mprage(trajectory, acq=acq, TI_pos=TI_pos, **MPRAGE)
+    assert seq.check_timing()[0]
+    times = dict(TE=8, ESP=20, TI=300, TR=800)
+    kwargs = dict(shot_at_ti=shot_at_ti, length=4)
+    _check_mprage_times(seq, **times, **kwargs)
+    seq = _reload(seq, tmp_path)
+    _check_mprage_times(seq, **times, **kwargs)
+    for hint, value in dict(TE=9, ESP=22, TI=350, TR=700).items():
+        times[hint] = value
+        seq.apply_soft_delay(**{hint: value * 1e-3})
+        _check_mprage_times(seq, **times, **kwargs)
+
+
+@pytest.mark.parametrize("sequence", ["gre", "mprage"])
+def test_pulseq_fixed_delays(acq, trajectory, sequence):
+    """The timings are the same without soft delays."""
+    pytest.importorskip("pypulseq")
+    function, kwargs = {"gre": (pulseq_gre, GRE), "mprage": (pulseq_mprage, MPRAGE)}[
+        sequence
+    ]
+    fixed = function(trajectory, acq=acq, soft_delays=False, **kwargs)
+    soft = function(trajectory, acq=acq, **kwargs)
+    assert not fixed.soft_delay_hints
+    assert fixed.check_timing()[0]
+    fixed, soft = _get_times(fixed), _get_times(soft)
+    for name in fixed:
+        np.testing.assert_allclose(fixed[name], soft[name], atol=1e-6)
+
+
+def test_pulseq_minimal_timings(caplog, acq, trajectory):
+    """Impossible timings are rejected, and the tight ones are not adjustable."""
+    pytest.importorskip("pypulseq")
+    kwargs = dict(TR=30, FA=10, acq=acq)
+    with pytest.raises(ValueError, match="Increase TE by at least") as error:
+        pulseq_gre(trajectory, TE=1, **kwargs)
+    missing = float(str(error.value).split("at least ")[1].split(" ms")[0])
+    seq = pulseq_gre(trajectory, TE=1 + missing, **kwargs)
+    assert list(seq.soft_delay_hints) == ["TR"]
+    assert "No room for the soft delays of TE" in caplog.text
+    _check_gre_times(seq, TR=30, TE=1 + missing)
+    with pytest.raises(ValueError, match="Increase TR by at least"):
+        pulseq_mprage(trajectory, acq=acq, **{**MPRAGE, "TR": 320})
+
+
+def test_pulseq_mprage_kspace(tmp_path, acq, physical_shots):
+    """The inversions and their spoilers do not change the k-space trajectory."""
+    pytest.importorskip("pypulseq")
+    trajectory = normalize_trajectory(physical_shots, acq)
+    mprage, _ = _read_kspace(
+        pulseq_mprage(trajectory, acq=acq, **MPRAGE), tmp_path, "mprage"
+    )
+    gre, _ = _read_kspace(pulseq_gre(trajectory, acq=acq, **GRE), tmp_path, "gre")
+    np.testing.assert_allclose(mprage, gre, atol=0.01)
+
+
+def test_pulseq_gradients(acq, trajectory):
+    """Providing the gradients gives the same sequence as the trajectory."""
+    pytest.importorskip("pypulseq")
+    kwargs = dict(acq=acq, use_rotations=False, connect_method="lp", **GRE)
+    readout, _ = convert_trajectory_to_gradients(trajectory, acq)
+    prephaser, spoiler = get_prephasors_and_spoilers(trajectory, acq=acq, method="lp")
+    expected = pulseq_gre(trajectory, **kwargs)
+    seq = pulseq_gre((prephaser, readout, spoiler), **kwargs)
+    _check_gre_times(seq, TR=30, TE=9)
+    np.testing.assert_allclose(
+        read_pulseq_traj(seq)[0], read_pulseq_traj(expected)[0], atol=0.1
+    )
+
+
+def test_pulseq_slices(acq, physical_shots):
+    """Slice-selective pulses excite each slice for every 2D shot."""
+    pytest.importorskip("pypulseq")
+    trajectory = normalize_trajectory(physical_shots[:4], acq)[..., :2]
+    positions = [-0.01, 0, 0.02]
+    seq = pulseq_mprage(
+        trajectory,
+        acq=acq,
+        slice_thickness=5e-3,
+        slice_positions=positions,
+        **MPRAGE,
+    )
+    blocks = [seq.get_block(index) for index in seq.block_events]
+    pulses = [b for b in blocks if b.rf is not None and b.rf.use == "excitation"]
+    excited = [b.rf.freq_offset / b.gz.amplitude for b in pulses]
+    np.testing.assert_allclose(excited, np.repeat(positions, 4), atol=1e-6)
+    # In 3D, slices require a slice-selective pulse
+    with pytest.raises(ValueError, match="slice-selective"):
+        pulseq_gre(
+            normalize_trajectory(physical_shots, acq),
+            acq=acq,
+            slice_positions=positions,
+            **GRE,
+        )
+
+
+def test_pulseq_2D_acquisition(physical_shots):
+    """A 2D acquisition requires the thickness of the slices."""
+    pytest.importorskip("pypulseq")
+    acq = Acquisition(fov=(0.2, 0.24), img_size=(64, 64))
+    trajectory = normalize_trajectory(physical_shots[..., :2], acq)
+    with pytest.raises(ValueError, match="slice_thickness"):
+        pulseq_gre(trajectory, acq=acq, **GRE)
+    seq = pulseq_gre(trajectory, acq=acq, slice_thickness=5e-3, **GRE)
+    np.testing.assert_allclose(seq.get_definition("FOV"), (0.2, 0.24, 5e-3))
+
+
+def test_pulseq_rf_spoiling(acq, trajectory):
+    """The phase of the RF spoiling is quadratic, for the pulses and the ADC."""
+    pytest.importorskip("pypulseq")
+    seq = pulseq_gre(trajectory, acq=acq, rf_spoiling_inc=117, **GRE)
+    blocks = [seq.get_block(index) for index in seq.block_events]
+    pulses = [b.rf for b in blocks if b.rf is not None]
+    n = np.arange(len(pulses))
+    expected = np.exp(1j * np.deg2rad(117 * n * (n + 1) / 2))
+    phases = np.array([rf.phase_offset for rf in pulses])
+    np.testing.assert_allclose(np.exp(1j * phases), expected, atol=1e-5)
+    receiver = np.array([b.adc.phase_offset for b in blocks if b.adc is not None])
+    np.testing.assert_allclose(np.exp(1j * receiver), expected, atol=1e-5)

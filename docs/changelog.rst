@@ -29,6 +29,13 @@ New features
   PyPulseq that provides ``make_rotation``, and ``use_rotations=False`` disables it.
   :func:`~mrinufft.io.detect_trajectory_rotations` finds these rotations (:gh:`373`).
 - :func:`~mrinufft.io.pulseq_gre` accepts 2D trajectories (:gh:`441`).
+- New :func:`~mrinufft.io.pulseq_mprage` sequence, for arbitrary 2D and 3D trajectories.
+- TE and TR of :func:`~mrinufft.io.pulseq_gre`, as well as TI and the echo spacing of
+  :func:`~mrinufft.io.pulseq_mprage`, can be changed on the scanner without creating
+  the sequence again, with the soft delays of Pulseq 1.5. Changing one of them preserves
+  the others. ``soft_delays=False`` disables it.
+- :func:`~mrinufft.io.pulseq_gre` supports slice-selective pulses, with
+  ``slice_thickness`` and ``slice_positions``. They are used by default in 2D.
 
 Improvements
 ^^^^^^^^^^^^
@@ -73,6 +80,13 @@ Fixes
 - :func:`~mrinufft.io.pulseq_gre` wrote the gradients in T/m instead of Hz/m, making
   them smaller by a factor gamma. Trajectories exceeding the hardware limits now raise
   an error (:gh:`441`).
+- :func:`~mrinufft.io.pulseq_gre` used the flip angle ``FA`` in radians instead of
+  degrees.
+- ``rf_spoiling_inc`` of :func:`~mrinufft.io.pulseq_gre` increased the RF phase linearly,
+  which does not spoil the magnetization. The phase is now quadratic.
+- TE was wrong in :func:`~mrinufft.io.pulseq_gre` with asymmetric RF pulses.
+- :func:`~mrinufft.io.read_pulseq_traj` returned an acquisition with wrong ``gamma``,
+  ``gmax`` and ``smax``.
 
 1.7.0 (2026-12-03)
 ------------------
