@@ -51,6 +51,8 @@ url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
+# Rotation extension (make_rotation), not released yet after 1.5.0.post2
+pypulseq = { git = "https://github.com/imr-framework/pypulseq", rev = "9337b85ae4a72a37b8b745b39a7674f2b3ed6609" }
 torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
 torchvision = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
 

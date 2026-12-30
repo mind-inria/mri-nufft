@@ -17,12 +17,26 @@ New features
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
+- :func:`~mrinufft.io.pulseq_gre` stores the readout only once, along with one rotation
+  per shot, when the shots are rotations of the same one. It requires a version of
+  PyPulseq that provides ``make_rotation``, and ``use_rotations=False`` disables it.
+  :func:`~mrinufft.io.detect_trajectory_rotations` finds these rotations (:gh:`373`).
+- :func:`~mrinufft.io.pulseq_gre` accepts 2D trajectories (:gh:`441`).
 
 Improvements
 ^^^^^^^^^^^^
 
 - The ``mlx-nufft`` extra accepts every ``0.3.x`` release of mlx-nufft from
   0.3.3 instead of exactly 0.3.3 (:gh:`447`).
+
+Fixes
+^^^^^
+
+- :func:`~mrinufft.io.pulseq_gre` wrote the gradients in T/m instead of Hz/m, making
+  them smaller by a factor gamma. Trajectories exceeding the hardware limits now raise
+  an error (:gh:`441`).
+- :func:`~mrinufft.io.pulseq_gre` used the flip angle ``FA`` in radians instead of
+  degrees (:gh:`441`).
 
 1.7.0 (2026-12-03)
 ------------------
