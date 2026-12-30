@@ -12,6 +12,13 @@ directly.
 Unreleased
 ----------
 
+Breaking changes
+^^^^^^^^^^^^^^^^
+
+- The ``damp`` of :func:`~mrinufft.extras.cg` is squared in the regularization, as
+  with ``lsqr`` and ``lsmr``: the same value now gives the same solution with the
+  three solvers. Pass ``sqrt(damp)`` to keep the previous one (:gh:`464`).
+
 New features
 ^^^^^^^^^^^^
 
@@ -28,6 +35,41 @@ Improvements
 
 - The ``mlx-nufft`` extra accepts every ``0.3.x`` release of mlx-nufft from
   0.3.3 instead of exactly 0.3.3 (:gh:`447`).
+- The default number of ``"svd"`` off-resonance interpolators follows the rank of the
+  phase term, instead of up to 10 times more. The corrected operators are faster and
+  need less memory, with the same accuracy (:gh:`463`).
+- :func:`~mrinufft.density.cell_count` is about 30 times faster on large 3D
+  trajectories (:gh:`468`).
+- On the CPU, the FFTs of the Toeplitz Gram operator and of the ``stacked`` backend
+  use several threads: ``OMP_NUM_THREADS``, or all the available cores. The
+  ``stacked`` backend also needs less memory (:gh:`466`).
+- The gradient with respect to the trajectory needs less memory: it does not store the
+  position of every voxel anymore (:gh:`467`).
+- :func:`~mrinufft.extras.cg` uses the optimal step sizes of the linear conjugate
+  gradient instead of a fixed one, and converges as fast as ``lsqr``. Its ``tol`` is
+  now relative to the initial gradient, and it starts from ``x0`` without ``x_init``,
+  as documented (:gh:`464`).
+
+Fixes
+^^^^^
+
+- Siemens raw data shifts are returned in the logical read, phase and slice axes
+  for reconstruction, instead of the patient Sag, Cor and Tra axes.
+- The ``"svd"`` off-resonance interpolators computed on the GPU, from a field map
+  on the GPU, were wrong with the default number of interpolators (:gh:`455`).
+- The ``cartesian`` operator has the same scale as the NUFFT backends: its outputs
+  were too small by a factor ``sqrt(prod(shape))`` (:gh:`448`).
+- The ``cartesian`` operator ignored its ``smaps`` (:gh:`459`).
+- The CPU operators and the ``cartesian`` operator are freed as soon as they are
+  deleted, and the methods of a copied operator no longer use the original one
+  (:gh:`469`).
+- The density is cast to the precision of the operator. ``finufft`` and ``ducc0``
+  failed with single precision samples and a double precision density, as given by
+  ``voronoi``, ``cell_count`` and ``radial`` (:gh:`460`).
+- ``adj_op`` of the ``stacked`` backend without smaps returned double precision images
+  for single precision data (:gh:`466`).
+- The gradient with respect to the trajectory was computed half a voxel off along the
+  dimensions of odd size (:gh:`467`).
 
 Fixes
 ^^^^^

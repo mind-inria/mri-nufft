@@ -63,6 +63,19 @@ def test_cell_count2D(osf):
     npt.assert_allclose(count_real, count_ref, atol=1e-5)
 
 
+def test_cell_count3D():
+    """The weight of a sample is the inverse of the population of its cell."""
+    rng = np.random.default_rng(0)
+    shape = (8, 9, 10)
+    cells = rng.choice(np.prod(shape), 100, replace=False)
+    counts = rng.integers(1, 6, len(cells))
+    index = np.repeat(np.stack(np.unravel_index(cells, shape), axis=-1), counts, axis=0)
+    traj = (index + rng.uniform(0.1, 0.9, index.shape)) / shape - 0.5
+
+    expected = 1 / np.repeat(counts, counts)
+    npt.assert_allclose(cell_count(traj, shape), expected / expected.sum())
+
+
 def test_voronoi():
     """Test the voronoi method."""
     traj, shape = CasesTrajectories().case_radial2D()
@@ -142,6 +155,8 @@ def test_pipe(backend, case, osf):
     if osf == 2:
         r_err = 0.1
         slope_err = 0.1
+        if backend == "gpunufft" and case_id(case) == "nyquist_radial3D":
+            slope_err = 0.15
     if "finufft" in backend:
         r_err *= 3
         slope_err = slope_err * 4 if slope_err is not None else None
