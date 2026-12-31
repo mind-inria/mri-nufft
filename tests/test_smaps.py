@@ -17,6 +17,7 @@ from mrinufft.extras.smaps import (
     _chc_exact_gpu,
     _crop_or_pad,
     _extract_kspace_center,
+    _fft_interpolate,
     _kernel_mask,
     _nufft_calibration_kspace,
 )
@@ -301,12 +302,27 @@ def test_cartesian_pisco_matches_reference_noisy():
     )
 
 
-def test_cartesian_espirit_decimated_recovers_smaps(cartesian_kspace_2d, phantom_2d):
-    """ESPIRiT on a decimated grid, interpolated back, should recover the maps."""
+@pytest.mark.parametrize("n_in, n_out", [(16, 32), (16, 33), (17, 33), (16, 16)])
+def test_fft_interpolate_keeps_center(n_in, n_out):
+    """The interpolation is exact on band-limited images, centered on ``n // 2``."""
+
+    def image(n):
+        x = (np.arange(n) - n // 2) / n
+        return np.stack([np.exp(2j * np.pi * k * x) for k in (-3, 0, 2)])
+
+    out = _fft_interpolate(image(n_in), (n_out,), complex_output=True)
+    np.testing.assert_allclose(out, image(n_out), atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    "method", [cartesian_espirit, cartesian_pisco], ids=["espirit", "pisco"]
+)
+def test_cartesian_decimated_recovers_smaps(cartesian_kspace_2d, phantom_2d, method):
+    """Maps on a decimated grid, interpolated back, should recover the true ones."""
     _, smaps_gt, mask = phantom_2d
-    est = cartesian_espirit(
-        cartesian_kspace_2d, (N, N), calib_width=16, kernel_size=5, decim=2
-    )
+    est = method(cartesian_kspace_2d, (N, N), calib_width=16, kernel_size=5, decim=2)
+    rss = np.linalg.norm(est, axis=0)
+    np.testing.assert_allclose(rss[rss > 0], 1, rtol=1e-5)
     assert (
         _abs_corr(_phase_reference(est)[:, mask], _phase_reference(smaps_gt)[:, mask])
         > 0.99
@@ -354,7 +370,7 @@ def test_nufft_calibration_kspace(radial_traj, ksp_data, cartesian_kspace_2d):
     """The calibration region matches the Cartesian k-space, on a small grid."""
     calib_width = (8, 7)
     kspace = _nufft_calibration_kspace(
-        radial_traj, (N, N), ksp_data, "finufft", None, 10, calib_width
+        radial_traj, (N, N), ksp_data, "finufft", 10, calib_width
     )
     assert kspace.shape == (N_COILS, 16, 14)
     calib = _crop_or_pad(kspace, (N_COILS, *calib_width))

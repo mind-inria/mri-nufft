@@ -78,6 +78,10 @@ Fixes
 - :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` returned the initial
   guess for all the batches if one of them was empty (:gh:`465`).
 - :func:`~mrinufft.extras.loss_l2_reg` ignored an integer ``damp`` (:gh:`465`).
+- With ``decim > 1``, the maps of :func:`~mrinufft.extras.espirit` and
+  :func:`~mrinufft.extras.pisco` were shifted by a fraction of a voxel along the
+  dimensions of odd size, and those of ``pisco`` were not normalized (:gh:`462`).
+
 
 1.7.0 (2026-12-03)
 ------------------
