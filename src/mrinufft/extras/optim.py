@@ -82,13 +82,32 @@ def _norm_batched_np(x: NDArray) -> NDArray:
 
 if CUPY_AVAILABLE:
     import cupy as cp
+    from cupy import cublas
 
     def _norm_batched_cp(x: NDArray) -> NDArray:
-        return cp.linalg.norm(x.reshape(x.shape[0], -1), axis=-1)
+        # Not cp.linalg.norm(..., axis=-1): it reduces each batch with a single block
+        # of threads, which is up to 30 times slower on large volumes.
+        norms = cp.empty(x.shape[0], dtype=x.real.dtype)
+        # cublas.nrm2 ignores the strides of its input.
+        x = cp.ascontiguousarray(x.reshape(x.shape[0], -1))
+        for i, batch in enumerate(x):
+            cublas.nrm2(batch, out=norms[i])
+        return norms
 
 
-def _bc_left(x, y):
-    """Broadcast x to y shape, starting from first axis.
+def _norm_batched_host(x: NDArray) -> NDArray:
+    """Norm of each batch, in the host memory.
+
+    The solvers do many operations on these few values. On the GPU, each would launch
+    a kernel, and each test would wait for it.
+    """
+    if get_array_module(x).__name__ == "cupy":
+        return cp.asnumpy(_norm_batched_cp(x))
+    return _norm_batched_np(x)
+
+
+def _bc_left(x, y, active=None):
+    """Broadcast x to y shape and device, starting from first axis.
 
     Usefull for applying batch-wise scaling factors. as regular numpy
     broadcasting start from the last axis.
@@ -99,13 +118,22 @@ def _bc_left(x, y):
         Array to broadcast.
     y : NDArray
         Target array.
+    active : NDArray, optional
+        Mask of the batches that x describes. The other batches of the scaled vector
+        must be zero: their factor is arbitrary.
 
     Returns
     -------
     NDArray
         Broadcasted array.
     """
-    return x.reshape(x.shape + (1,) * (y.ndim - x.ndim))
+    if x.size == 1:
+        return x.item()  # no transfer to the GPU
+    if active is not None:
+        factors = np.ones(active.shape, dtype=x.dtype)
+        factors[active] = x
+        x = factors
+    return get_array_module(y).asarray(x.reshape(x.shape + (1,) * (y.ndim - x.ndim)))
 
 
 @with_numpy_cupy
@@ -157,7 +185,7 @@ def loss_l2_reg(
     residual.reshape(operator.n_batchs, -1)
     norm_res = norm_batched(residual).squeeze()
 
-    if (isinstance(damp, float | np.generic | xp.generic) and damp != 0.0) or (
+    if (isinstance(damp, int | float | np.generic | xp.generic) and damp != 0.0) or (
         isinstance(damp, xp.ndarray) and xp.any(damp)
     ):
         image_ = image.reshape(operator.img_full_shape)
@@ -337,12 +365,12 @@ def lsqr(
             x_init = _scaled_dcp(operator, kspace_data)
         old_density = operator.density
         operator.density = None
-    norm_batched = _norm_batched_cp if xp.__name__ == "cupy" else _norm_batched_np
+    norm_batched = _norm_batched_host
     ctol = 0
     if conlim > 0:
         ctol = 1 / conlim
 
-    eps = xp.finfo(kspace_data.dtype).eps
+    eps = np.finfo(kspace_data.dtype).eps
 
     kspace_data = kspace_data.reshape(operator.ksp_full_shape)
     if kspace_data.ndim > 1:
@@ -359,7 +387,7 @@ def lsqr(
             x0 = x0.reshape(operator.img_full_shape)
             x_init = xp.copy(x0).reshape(operator.img_full_shape)
     else:
-        x_init = x_init.reshape(operator.img_full_shape)
+        x_init = x_init.reshape(operator.img_full_shape).copy()
     x = x_init
 
     beta = bnorm.copy()
@@ -370,25 +398,26 @@ def lsqr(
         u -= operator.op(x).reshape(operator.ksp_full_shape)
         beta = norm_batched(u)
 
-    if xp.all(beta) > 0:
-        u /= _bc_left(beta, u)
-        v = operator.adj_op(u).reshape(operator.img_full_shape)
-        alpha = norm_batched(v)
-    else:
-        v = xp.copy(x)
-        alpha = xp.zeros(v.shape[0])
+    u /= _bc_left(np.where(beta == 0, 1, beta), u)
+    v = operator.adj_op(u).reshape(operator.img_full_shape)
+    alpha = norm_batched(v)
 
-    if xp.any((alpha * beta) == 0):
+    # The initial guess is already a solution for the other batches: their vectors stay
+    # at zero, and the scalars below only describe the active ones.
+    active = (alpha * beta) != 0
+    if not np.any(active):
         if old_density is not None:
             operator.density = old_density
-        return x
-
-    if xp.all(alpha) > 0:
-        v /= _bc_left(alpha, v)
+        return operator._safe_squeeze(x)
+    if not np.all(active):
+        u[xp.asarray(~active)] = 0
+        v[xp.asarray(~active)] = 0
+    alpha, beta, bnorm = alpha[active], beta[active], bnorm[active]
+    v /= _bc_left(alpha, v, active)
     w = xp.copy(v)
 
     rhobar = alpha
-    phibar = rnorm = r1norm = beta
+    phibar = rnorm = beta
     arnorm = alpha * beta
 
     ddnorm = res2 = xnorm = xxnorm = z = anorm = acond = 0.0
@@ -400,20 +429,20 @@ def lsqr(
     callback_returns = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-        u *= -_bc_left(alpha, u)
+        u *= -_bc_left(alpha, u, active)
         u += operator.op(v).reshape(operator.ksp_full_shape)
-        beta = norm_batched(u)
+        beta = norm_batched(u)[active]
 
-        if xp.all(beta) > 0:
-            u /= _bc_left(beta, u)
-            anorm = xp.sqrt(anorm**2 + alpha**2 + beta**2 + dampsq)
-            v *= -_bc_left(beta, v)
+        if np.all(beta) > 0:
+            u /= _bc_left(beta, u, active)
+            anorm = np.sqrt(anorm**2 + alpha**2 + beta**2 + dampsq)
+            v *= -_bc_left(beta, v, active)
             v += operator.adj_op(u).reshape(operator.img_full_shape)
-            alpha = norm_batched(v)
-            if xp.all(alpha) > 0:
-                v /= _bc_left(alpha, v)
+            alpha = norm_batched(v)[active]
+            if np.all(alpha) > 0:
+                v /= _bc_left(alpha, v, active)
         if damp:
-            rhobar1 = xp.sqrt(rhobar**2 + dampsq)
+            rhobar1 = np.sqrt(rhobar**2 + dampsq)
             cs1 = rhobar / rhobar1
             sn1 = damp / rhobar1
             psi = sn1 * phibar
@@ -432,14 +461,14 @@ def lsqr(
         tau = sn * phi
         t1 = phi / rho
         t2 = -theta / rho
-        dk = w / _bc_left(rho, w)
+        dk = w / _bc_left(rho, w, active)
 
         # update x and w
-        x += _bc_left(t1, w) * w
-        w *= _bc_left(t2, w)
+        x += _bc_left(t1, w, active) * w
+        w *= _bc_left(t2, w, active)
         w += v
 
-        ddnorm += norm_batched(dk) ** 2
+        ddnorm += norm_batched(dk)[active] ** 2
 
         # Use a plane rotation on the right to eliminate the
         # super-diagonal element (theta) of the upper-bidiagonal matrix.
@@ -448,8 +477,8 @@ def lsqr(
         gambar = -cs2 * rho
         rhs = phi - delta * z
         zbar = rhs / gambar
-        xnorm = xp.sqrt(xxnorm + zbar**2)
-        gamma = xp.sqrt(gambar**2 + theta**2)
+        xnorm = np.sqrt(xxnorm + zbar**2)
+        gamma = np.sqrt(gambar**2 + theta**2)
         cs2 = gambar / gamma
         sn2 = theta / gamma
         z = rhs / gamma
@@ -458,26 +487,11 @@ def lsqr(
         # Test for convergence.
         # First, estimate the condition of the matrix  Abar,
         # and the norms of  rbar  and  Abar'rbar.
-        acond = anorm * xp.sqrt(ddnorm)
+        acond = anorm * np.sqrt(ddnorm)
         res1 = phibar**2
         res2 += psi**2
-        rnorm = xp.sqrt(res1 + res2)
-        arnorm = alpha * xp.abs(tau)
-
-        # Distinguish between
-        #    r1norm = ||b - Ax|| and
-        #    r2norm = rnorm in current code
-        #           = sqrt(r1norm^2 + damp^2*||x - x0||^2).
-        #    Estimate r1norm from
-        #    r1norm = sqrt(r2norm^2 - damp^2*||x - x0||^2).
-        # Although there is cancellation, it might be accurate enough.
-        if damp > 0:
-            r1sq = rnorm**2 - dampsq * xxnorm
-            r1norm = xp.sqrt(xp.abs(r1sq))
-            if r1sq < 0:
-                r1norm = -r1norm
-        else:
-            r1norm = rnorm
+        rnorm = np.sqrt(res1 + res2)
+        arnorm = alpha * np.abs(tau)
 
         # Now use these norms to estimate certain other quantities,
         # some of which will be small near a solution.
@@ -498,18 +512,18 @@ def lsqr(
                 callback(x, operator, kspace_data, damp=damp, x0=x0)
             )
 
-        if xp.all(1 + test3 <= 1):
+        if np.all(1 + test3 <= 1):
             istop = 6
-        elif xp.all(1 + test2 <= 1):
+        elif np.all(1 + test2 <= 1):
             istop = 5
-        elif xp.all(1 + t1 <= 1):
+        elif np.all(1 + t1 <= 1):
             istop = 4
         # Allow for tolerances set by the user.
-        elif xp.all(test3 <= ctol):
+        elif np.all(test3 <= ctol):
             istop = 3
-        elif xp.all(test2 <= atol):
+        elif np.all(test2 <= atol):
             istop = 2
-        elif xp.all(test1 <= rtol):
+        elif np.all(test1 <= rtol):
             istop = 1
 
         if istop:
@@ -594,7 +608,7 @@ def lsmr(
             x_init = _scaled_dcp(operator, kspace_data)
         old_density = operator.density
         operator.density = None
-    norm_batched = _norm_batched_cp if xp.__name__ == "cupy" else _norm_batched_np
+    norm_batched = _norm_batched_host
 
     ctol = 0
     if conlim > 0:
@@ -632,7 +646,7 @@ def lsmr(
             x0 = x0.reshape(operator.img_full_shape)
             x_init = xp.copy(x0).reshape(operator.img_full_shape)
     else:
-        x_init = x_init.reshape(operator.img_full_shape)
+        x_init = x_init.reshape(operator.img_full_shape).copy()
     x = x_init
 
     beta = normb.copy()
@@ -643,23 +657,24 @@ def lsmr(
         u -= A(x)
         beta = norm_batched(u)
 
-    if xp.all(beta) > 0:
-        u /= _bc_left(beta, u)
-        v = AT(u)
-        alpha = norm_batched(v)
-    else:
-        v = xp.copy(x)
-        alpha = xp.zeros(v.shape[0])
+    u /= _bc_left(np.where(beta == 0, 1, beta), u)
+    v = AT(u)
+    alpha = norm_batched(v)
 
-    if xp.any((alpha * beta) == 0):
+    # The initial guess is already a solution for the other batches: their vectors stay
+    # at zero, and the scalars below only describe the active ones.
+    active = (alpha * beta) != 0
+    if not np.any(active):
         if old_density is not None:
             operator.density = old_density
-        return x
+        return operator._safe_squeeze(x)
+    if not np.all(active):
+        u[xp.asarray(~active)] = 0
+        v[xp.asarray(~active)] = 0
+    alpha, beta, normb = alpha[active], beta[active], normb[active]
+    v /= _bc_left(alpha, v, active)
 
-    if xp.all(alpha) > 0:
-        v /= _bc_left(alpha, v)
-
-    damp = xp.full(operator.n_batchs, damp, xp.float32)
+    damp_ = np.full(operator.n_batchs, damp, np.float32)[active]
 
     # initialize variable for 1st iteration
     itn = 0
@@ -687,8 +702,8 @@ def lsmr(
 
     normA2 = alpha * alpha
     maxrbar = 0
-    minrbar = 1e100
-    normA = xp.sqrt(normA2)
+    minrbar = np.inf
+    normA = np.sqrt(normA2)
     condA = 1
     normx = 0
 
@@ -699,19 +714,19 @@ def lsmr(
     callback_returns = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-        u *= -_bc_left(alpha, u)
+        u *= -_bc_left(alpha, u, active)
         u += A(v)
-        beta = norm_batched(u)
+        beta = norm_batched(u)[active]
 
-        if xp.all(beta) > 0:
-            u /= _bc_left(beta, u)
-            v *= -_bc_left(beta, v)
+        if np.all(beta) > 0:
+            u /= _bc_left(beta, u, active)
+            v *= -_bc_left(beta, v, active)
             v += AT(u)
-            alpha = norm_batched(v)
-            if xp.all(alpha) > 0:
-                v /= _bc_left(alpha, v)
+            alpha = norm_batched(v)[active]
+            if np.all(alpha) > 0:
+                v /= _bc_left(alpha, v, active)
 
-        chat, shat, alphahat = _sym_ortho(alphabar, damp)
+        chat, shat, alphahat = _sym_ortho(alphabar, damp_)
 
         rhoold = rho
         c, s, rho = _sym_ortho(alphahat, beta)
@@ -730,10 +745,10 @@ def lsmr(
 
         # Update h, h_hat, x.
 
-        hbar *= _bc_left(-(thetabar * rho / (rhoold * rhobarold)), hbar)
+        hbar *= _bc_left(-(thetabar * rho / (rhoold * rhobarold)), hbar, active)
         hbar += h
-        x += _bc_left((zeta / (rho * rhobar)), hbar) * hbar
-        h *= _bc_left(-(thetanew / rho), h)
+        x += _bc_left((zeta / (rho * rhobar)), hbar, active) * hbar
+        h *= _bc_left(-(thetanew / rho), h, active)
         h += v
 
         # Estimate of ||r||.
@@ -761,34 +776,34 @@ def lsmr(
         tautildeold = (zetaold - thetatildeold * tautildeold) / rhotildeold
         taud = (zeta - thetatilde * tautildeold) / rhodold
         d = d + betacheck * betacheck
-        normr = xp.sqrt(d + (betad - taud) ** 2 + betadd * betadd)
+        normr = np.sqrt(d + (betad - taud) ** 2 + betadd * betadd)
 
         # Estimate ||A||.
         normA2 = normA2 + beta * beta
-        normA = xp.sqrt(normA2)
+        normA = np.sqrt(normA2)
         normA2 = normA2 + alpha * alpha
 
         # Estimate cond(A).
         # We use the batch dimension for getting better estimates
-        maxrbar = xp.max(xp.maximum(maxrbar, rhobarold))
+        maxrbar = np.max(np.maximum(maxrbar, rhobarold))
         if itn > 1:
-            minrbar = xp.min(xp.minimum(minrbar, rhobarold))
-        condA = xp.mean(xp.maximum(maxrbar, rhotemp) / xp.minimum(minrbar, rhotemp))
+            minrbar = np.min(np.minimum(minrbar, rhobarold))
+        condA = np.mean(np.maximum(maxrbar, rhotemp) / np.minimum(minrbar, rhotemp))
 
         # Test for convergence.
 
         # Compute norms for convergence testing.
         normar = abs(zetabar)
-        normx = norm_batched(x)
+        normx = norm_batched(x)[active]
 
         # Now use these norms to estimate certain other quantities,
         # some of which will be small near a solution.
 
         test1 = normr / normb
-        if xp.all((normA * normr) != 0):
+        if np.all((normA * normr) != 0):
             test2 = normar / (normA * normr)
         else:
-            test2 = xp.inf
+            test2 = np.inf
         test3 = 1 / condA
         t1 = test1 / (1 + normA * normx / normb)
         rtol = btol + atol * normA * normx / normb
@@ -804,18 +819,18 @@ def lsmr(
                 callback(x, operator, kspace_data, damp=damp, x0=x0)
             )
 
-        if xp.all(1 + test3 <= 1):
+        if np.all(1 + test3 <= 1):
             istop = 6
-        elif xp.all(1 + test2 <= 1):
+        elif np.all(1 + test2 <= 1):
             istop = 5
-        elif xp.all(1 + t1 <= 1):
+        elif np.all(1 + t1 <= 1):
             istop = 4
         # Allow for tolerances set by the user.
-        elif xp.all(test3 <= ctol):
+        elif np.all(test3 <= ctol):
             istop = 3
-        elif xp.all(test2 <= atol):
+        elif np.all(test2 <= atol):
             istop = 2
-        elif xp.all(test1 <= rtol):
+        elif np.all(test1 <= rtol):
             istop = 1
 
         if istop:
@@ -829,6 +844,15 @@ def lsmr(
     if callback_returns:
         return x, callback_returns
     return x
+
+
+def _batched_vdot(a: NDArray, b: NDArray) -> NDArray:
+    """Real part of the dot product of each batch and coil, broadcastable to them."""
+    xp = get_array_module(a)
+    n_images = a.shape[0] * a.shape[1]
+    a_, b_ = a.reshape(n_images, -1), b.reshape(n_images, -1)
+    dots = xp.stack([xp.vdot(a_[i], b_[i]).real for i in range(n_images)])
+    return dots.reshape(a.shape[:2] + (1,) * (a.ndim - 2))
 
 
 @register_optim
@@ -845,27 +869,33 @@ def cg(
     callback: Callable | None = None,
 ):
     r"""
-    Perform conjugate gradient (CG) optimization for image reconstruction.
+    Solve a regularized linear least-squares problem with the conjugate gradient (CG).
 
-    The image is updated using the gradient of a data consistency term,
-    and a velocity vector is used to accelerate convergence.
+    The algorithm is applied to the normal equations of
+
+    .. math::
+
+        \arg\min \|A x - b\|_2^2 + \gamma^2 \|x - x0\|_2^2
+
+    with :math:`\gamma` the damping. Each batch, and each coil without sensitivity
+    maps, is an independent problem with its own step sizes.
 
     Parameters
     ----------
     ${base_params}
 
     tol: float
-        Tolerance for converge check.
+        Tolerance on the norm of the gradient, relative to the one of the initial
+        guess.
 
     ${returns}
 
     References
     ----------
-    https://en.m.wikipedia.org/wiki/Nonlinear_conjugate_gradient_method
+    Hestenes, M. R., & Stiefel, E. (1952). Methods of conjugate gradients for solving
+    linear systems. Journal of Research of the National Bureau of Standards, 49(6),
+    409-436.
     """
-    lipschitz_cst = operator.get_lipschitz_cst()
-    if operator.backend == "cufinufft":
-        lipschitz_cst = float(lipschitz_cst.get())  # ty: ignore[missing-attribute]
     xp = get_array_module(kspace_data)
     old_density = None
     if operator.uses_density:
@@ -873,46 +903,42 @@ def cg(
             x_init = _scaled_dcp(operator, kspace_data)
         old_density = operator.density
         operator.density = None
-    image = (
-        xp.zeros(operator.img_full_shape, dtype=kspace_data.dtype)
-        if x_init is None
-        else x_init.reshape(operator.img_full_shape)
-    )
-    velocity = xp.zeros_like(image)
+    if x_init is None:
+        x_init = x0
+    if x_init is None:
+        image = xp.zeros(operator.img_full_shape, dtype=kspace_data.dtype)
+    else:
+        image = x_init.reshape(operator.img_full_shape).copy()
 
-    grad = operator.data_consistency(image, kspace_data).reshape(
-        operator.img_full_shape
-    )
+    dampsq = damp**2
+    # Opposite of the gradient, updated with the image.
+    residual = -operator.data_consistency(image, kspace_data).reshape(image.shape)
     if damp:
+        residual -= dampsq * image
         if x0 is not None:
-            grad += damp * (image - x0)
-        else:
-            grad += damp * image
-    velocity = tol * velocity + grad / lipschitz_cst
-    image = image - velocity
+            residual += dampsq * x0.reshape(image.shape)
+    direction = residual.copy()
+    energy = _batched_vdot(residual, residual)
+    threshold = tol**2 * energy
 
     callbacks_results = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-        grad_new = operator.data_consistency(image, kspace_data).reshape(
-            operator.img_full_shape
-        )
-        if damp:
-            if x0 is not None:
-                grad_new += damp * (image - x0.reshape(operator.img_full_shape))
-            else:
-                grad_new += damp * image
-        if xp.linalg.norm(grad_new) <= tol:
+        if xp.all(energy <= threshold):
             break
+        gram = operator.adj_op(operator.op(direction)).reshape(image.shape)
+        if damp:
+            gram += dampsq * direction
+        curvature = _batched_vdot(direction, gram)
+        # Both are zero for a batch or a coil without signal.
+        step = energy / xp.where(curvature == 0, 1, curvature)
+        image += step * direction
+        residual -= step * gram
 
-        beta = xp.dot(
-            grad_new.flatten(), (grad_new.flatten() - grad.flatten())
-        ) / xp.dot(grad.flatten(), grad.flatten())
-        beta = max(0, beta)  # Polak-Ribiere formula is used to compute the beta
-        velocity = grad_new + beta * velocity
-
-        image = image - velocity / lipschitz_cst
-        grad = grad_new
+        old_energy = energy
+        energy = _batched_vdot(residual, residual)
+        direction *= energy / xp.where(old_energy == 0, 1, old_energy)
+        direction += residual
         if callback:
             callbacks_results.append(
                 callback(

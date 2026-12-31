@@ -12,6 +12,13 @@ directly.
 Unreleased
 ----------
 
+Breaking changes
+^^^^^^^^^^^^^^^^
+
+- The ``damp`` of :func:`~mrinufft.extras.cg` is squared in the regularization, as
+  with ``lsqr`` and ``lsmr``: the same value now gives the same solution with the
+  three solvers. Pass ``sqrt(damp)`` to keep the previous one (:gh:`464`).
+
 New features
 ^^^^^^^^^^^^
 
@@ -38,6 +45,16 @@ Improvements
   ``stacked`` backend also needs less memory (:gh:`466`).
 - The gradient with respect to the trajectory needs less memory: it does not store the
   position of every voxel anymore (:gh:`467`).
+- :func:`~mrinufft.extras.cg` uses the optimal step sizes of the linear conjugate
+  gradient instead of a fixed one, and converges as fast as ``lsqr``. Its ``tol`` is
+  now relative to the initial gradient, and it starts from ``x0`` without ``x_init``,
+  as documented (:gh:`464`).
+- :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` keep their scalars
+  on the host, and compute their norms with the whole GPU: small problems and large
+  volumes are faster on the GPU (:gh:`465`).
+- :func:`~mrinufft.extras.espirit` and :func:`~mrinufft.extras.pisco` reconstruct
+  the calibration region on a grid of twice its width instead of the full image,
+  which is faster and needs less memory (:gh:`461`).
 
 Fixes
 ^^^^^
@@ -59,6 +76,11 @@ Fixes
   for single precision data (:gh:`466`).
 - The gradient with respect to the trajectory was computed half a voxel off along the
   dimensions of odd size (:gh:`467`).
+- :func:`~mrinufft.extras.lsqr` accepts ``damp`` with several batches, and ``lsqr``
+  and ``lsmr`` do not modify ``x_init`` anymore (:gh:`465`).
+- :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` returned the initial
+  guess for all the batches if one of them was empty (:gh:`465`).
+- :func:`~mrinufft.extras.loss_l2_reg` ignored an integer ``damp`` (:gh:`465`).
 
 1.7.0 (2026-12-03)
 ------------------
