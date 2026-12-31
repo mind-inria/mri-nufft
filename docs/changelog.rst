@@ -24,6 +24,7 @@ New features
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
+- PyGROG geometric ``grog`` backend, installed with the ``grog`` extra (:gh:`371`).
 
 Improvements
 ^^^^^^^^^^^^

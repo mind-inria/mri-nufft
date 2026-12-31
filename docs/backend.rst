@@ -17,6 +17,7 @@ Backend              Hardward     Batch computation   Precision        Array Int
 cufinufft_           GPU (CUDA)   ✔                   single           cupy/torch/numpy
 finufft_             CPU          ✔                   single/double    numpy/torch
 gpunufft_            GPU          ✔                   single/double    numpy/torch/cupy
+grog_                CPU/GPU      ✔                   single           numpy/torch/cupy
 tensorflow-nufft_    GPU (CUDA)   ✘                   single           tensorflow
 pynufft-cpu_         CPU          ✘                   single/double    numpy
 pynfft_              CPU          ✘                   single/double    numpy
@@ -38,6 +39,7 @@ stacked (*)          CPU/GPU      ✔                   single/double    numpy
 .. _sigpy: https://github.com/sigpy/sigpy
 .. _ducc0: https://github.com/mreineck/ducc
 .. _mlx-nufft: https://github.com/martinlachaine/mlx-nufft
+.. _grog: https://github.com/FiRMLAB-Pisa/pygrog
 
 * mlx-nufft accepts double-precision inputs but computes at single-precision
   accuracy.
@@ -123,6 +125,27 @@ from source instead of using binary wheels:
 .. code-block:: sh
 
     pip install --no-binary ducc0 ducc0
+
+
+GROG
+~~~~
+
+Unlike a classical NUFFT, which evaluates the Fourier transform at each
+requested trajectory location, PyGROG's geometric GROG backend maps each
+trajectory point to nearby Cartesian grid locations and applies a Cartesian
+FFT. Its output therefore contains neighbor-expanded grid coefficients rather
+than Fourier samples at the original locations; it is a distinct gridding
+approximation, not a drop-in NUFFT replacement. This interface does not apply
+calibration-derived GRAPPA interpolation, which is a separate PyGROG workflow.
+Install the backend with ``pip install "mri-nufft[grog]"``:
+
+.. code-block:: python
+
+    grog = get_operator("grog")(
+        samples,
+        shape,
+        n_coils=1,
+    )
 
 
 Which backend to use
