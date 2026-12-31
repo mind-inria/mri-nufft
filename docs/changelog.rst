@@ -47,6 +47,9 @@ Improvements
 - :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` keep their scalars
   on the host, and compute their norms with the whole GPU: small problems and large
   volumes are faster on the GPU (:gh:`465`).
+- :func:`~mrinufft.extras.espirit` and :func:`~mrinufft.extras.pisco` reconstruct
+  the calibration region on a grid of twice its width instead of the full image,
+  which is faster and needs less memory (:gh:`461`).
 
 Fixes
 ^^^^^
