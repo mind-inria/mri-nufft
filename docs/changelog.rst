@@ -44,6 +44,9 @@ Improvements
   gradient instead of a fixed one, and converges as fast as ``lsqr``. Its ``tol`` is
   now relative to the initial gradient, and it starts from ``x0`` without ``x_init``,
   as documented (:gh:`464`).
+- :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` keep their scalars
+  on the host, and compute their norms with the whole GPU: small problems and large
+  volumes are faster on the GPU (:gh:`465`).
 
 Fixes
 ^^^^^
@@ -65,6 +68,11 @@ Fixes
   for single precision data (:gh:`466`).
 - The gradient with respect to the trajectory was computed half a voxel off along the
   dimensions of odd size (:gh:`467`).
+- :func:`~mrinufft.extras.lsqr` accepts ``damp`` with several batches, and ``lsqr``
+  and ``lsmr`` do not modify ``x_init`` anymore (:gh:`465`).
+- :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` returned the initial
+  guess for all the batches if one of them was empty (:gh:`465`).
+- :func:`~mrinufft.extras.loss_l2_reg` ignored an integer ``damp`` (:gh:`465`).
 
 1.7.0 (2026-12-03)
 ------------------
