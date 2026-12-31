@@ -70,6 +70,9 @@ Fixes
   dimensions of odd size (:gh:`467`).
 - :func:`~mrinufft.extras.lsqr` accepts ``damp`` with several batches, and ``lsqr``
   and ``lsmr`` do not modify ``x_init`` anymore (:gh:`465`).
+- :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` returned the initial
+  guess for all the batches if one of them was empty (:gh:`465`).
+- :func:`~mrinufft.extras.loss_l2_reg` ignored an integer ``damp`` (:gh:`465`).
 
 1.7.0 (2026-12-03)
 ------------------

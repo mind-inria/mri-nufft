@@ -106,7 +106,7 @@ def _norm_batched_host(x: NDArray) -> NDArray:
     return _norm_batched_np(x)
 
 
-def _bc_left(x, y):
+def _bc_left(x, y, active=None):
     """Broadcast x to y shape and device, starting from first axis.
 
     Usefull for applying batch-wise scaling factors. as regular numpy
@@ -118,6 +118,9 @@ def _bc_left(x, y):
         Array to broadcast.
     y : NDArray
         Target array.
+    active : NDArray, optional
+        Mask of the batches that x describes. The other batches of the scaled vector
+        must be zero: their factor is arbitrary.
 
     Returns
     -------
@@ -126,6 +129,10 @@ def _bc_left(x, y):
     """
     if x.size == 1:
         return x.item()  # no transfer to the GPU
+    if active is not None:
+        factors = np.ones(active.shape, dtype=x.dtype)
+        factors[active] = x
+        x = factors
     return get_array_module(y).asarray(x.reshape(x.shape + (1,) * (y.ndim - x.ndim)))
 
 
@@ -178,7 +185,7 @@ def loss_l2_reg(
     residual.reshape(operator.n_batchs, -1)
     norm_res = norm_batched(residual).squeeze()
 
-    if (isinstance(damp, float | np.generic | xp.generic) and damp != 0.0) or (
+    if (isinstance(damp, int | float | np.generic | xp.generic) and damp != 0.0) or (
         isinstance(damp, xp.ndarray) and xp.any(damp)
     ):
         image_ = image.reshape(operator.img_full_shape)
@@ -391,21 +398,22 @@ def lsqr(
         u -= operator.op(x).reshape(operator.ksp_full_shape)
         beta = norm_batched(u)
 
-    if np.all(beta) > 0:
-        u /= _bc_left(beta, u)
-        v = operator.adj_op(u).reshape(operator.img_full_shape)
-        alpha = norm_batched(v)
-    else:
-        v = xp.copy(x)
-        alpha = np.zeros(v.shape[0])
+    u /= _bc_left(np.where(beta == 0, 1, beta), u)
+    v = operator.adj_op(u).reshape(operator.img_full_shape)
+    alpha = norm_batched(v)
 
-    if np.any((alpha * beta) == 0):
+    # The initial guess is already a solution for the other batches: their vectors stay
+    # at zero, and the scalars below only describe the active ones.
+    active = (alpha * beta) != 0
+    if not np.any(active):
         if old_density is not None:
             operator.density = old_density
-        return x
-
-    if np.all(alpha) > 0:
-        v /= _bc_left(alpha, v)
+        return operator._safe_squeeze(x)
+    if not np.all(active):
+        u[xp.asarray(~active)] = 0
+        v[xp.asarray(~active)] = 0
+    alpha, beta, bnorm = alpha[active], beta[active], bnorm[active]
+    v /= _bc_left(alpha, v, active)
     w = xp.copy(v)
 
     rhobar = alpha
@@ -421,18 +429,18 @@ def lsqr(
     callback_returns = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-        u *= -_bc_left(alpha, u)
+        u *= -_bc_left(alpha, u, active)
         u += operator.op(v).reshape(operator.ksp_full_shape)
-        beta = norm_batched(u)
+        beta = norm_batched(u)[active]
 
         if np.all(beta) > 0:
-            u /= _bc_left(beta, u)
+            u /= _bc_left(beta, u, active)
             anorm = np.sqrt(anorm**2 + alpha**2 + beta**2 + dampsq)
-            v *= -_bc_left(beta, v)
+            v *= -_bc_left(beta, v, active)
             v += operator.adj_op(u).reshape(operator.img_full_shape)
-            alpha = norm_batched(v)
+            alpha = norm_batched(v)[active]
             if np.all(alpha) > 0:
-                v /= _bc_left(alpha, v)
+                v /= _bc_left(alpha, v, active)
         if damp:
             rhobar1 = np.sqrt(rhobar**2 + dampsq)
             cs1 = rhobar / rhobar1
@@ -453,14 +461,14 @@ def lsqr(
         tau = sn * phi
         t1 = phi / rho
         t2 = -theta / rho
-        dk = w / _bc_left(rho, w)
+        dk = w / _bc_left(rho, w, active)
 
         # update x and w
-        x += _bc_left(t1, w) * w
-        w *= _bc_left(t2, w)
+        x += _bc_left(t1, w, active) * w
+        w *= _bc_left(t2, w, active)
         w += v
 
-        ddnorm += norm_batched(dk) ** 2
+        ddnorm += norm_batched(dk)[active] ** 2
 
         # Use a plane rotation on the right to eliminate the
         # super-diagonal element (theta) of the upper-bidiagonal matrix.
@@ -649,23 +657,24 @@ def lsmr(
         u -= A(x)
         beta = norm_batched(u)
 
-    if np.all(beta) > 0:
-        u /= _bc_left(beta, u)
-        v = AT(u)
-        alpha = norm_batched(v)
-    else:
-        v = xp.copy(x)
-        alpha = np.zeros(v.shape[0])
+    u /= _bc_left(np.where(beta == 0, 1, beta), u)
+    v = AT(u)
+    alpha = norm_batched(v)
 
-    if np.any((alpha * beta) == 0):
+    # The initial guess is already a solution for the other batches: their vectors stay
+    # at zero, and the scalars below only describe the active ones.
+    active = (alpha * beta) != 0
+    if not np.any(active):
         if old_density is not None:
             operator.density = old_density
-        return x
+        return operator._safe_squeeze(x)
+    if not np.all(active):
+        u[xp.asarray(~active)] = 0
+        v[xp.asarray(~active)] = 0
+    alpha, beta, normb = alpha[active], beta[active], normb[active]
+    v /= _bc_left(alpha, v, active)
 
-    if np.all(alpha) > 0:
-        v /= _bc_left(alpha, v)
-
-    damp_ = np.full(operator.n_batchs, damp, np.float32)
+    damp_ = np.full(operator.n_batchs, damp, np.float32)[active]
 
     # initialize variable for 1st iteration
     itn = 0
@@ -705,17 +714,17 @@ def lsmr(
     callback_returns = []
     progressbar = _progressbar(progressbar, max_iter)
     for _ in range(max_iter):
-        u *= -_bc_left(alpha, u)
+        u *= -_bc_left(alpha, u, active)
         u += A(v)
-        beta = norm_batched(u)
+        beta = norm_batched(u)[active]
 
         if np.all(beta) > 0:
-            u /= _bc_left(beta, u)
-            v *= -_bc_left(beta, v)
+            u /= _bc_left(beta, u, active)
+            v *= -_bc_left(beta, v, active)
             v += AT(u)
-            alpha = norm_batched(v)
+            alpha = norm_batched(v)[active]
             if np.all(alpha) > 0:
-                v /= _bc_left(alpha, v)
+                v /= _bc_left(alpha, v, active)
 
         chat, shat, alphahat = _sym_ortho(alphabar, damp_)
 
@@ -736,10 +745,10 @@ def lsmr(
 
         # Update h, h_hat, x.
 
-        hbar *= _bc_left(-(thetabar * rho / (rhoold * rhobarold)), hbar)
+        hbar *= _bc_left(-(thetabar * rho / (rhoold * rhobarold)), hbar, active)
         hbar += h
-        x += _bc_left((zeta / (rho * rhobar)), hbar) * hbar
-        h *= _bc_left(-(thetanew / rho), h)
+        x += _bc_left((zeta / (rho * rhobar)), hbar, active) * hbar
+        h *= _bc_left(-(thetanew / rho), h, active)
         h += v
 
         # Estimate of ||r||.
@@ -785,7 +794,7 @@ def lsmr(
 
         # Compute norms for convergence testing.
         normar = abs(zetabar)
-        normx = norm_batched(x)
+        normx = norm_batched(x)[active]
 
         # Now use these norms to estimate certain other quantities,
         # some of which will be small near a solution.

@@ -84,24 +84,34 @@ def test_solvers_keep_inputs(operator, kspace, optim):
 @mark.parametrize("backend", param_backends("finufft", "cufinufft"))
 @parametrize_array_interface("numpy", "cupy")
 @mark.parametrize("damp", [0.0, 0.5])
+@mark.parametrize("scales", [(1, 10), (1, 0, 10), (0, 1), (0, 0)])
 @mark.parametrize("optim", ["lsqr", "lsmr"])
-def test_batched_solvers(backend, array_interface, damp, optim):
-    """LSQR and LSMR solve each batch as CG does, from host or GPU data."""
+def test_batched_solvers(backend, array_interface, damp, scales, optim):
+    """LSQR and LSMR solve each batch as CG does, even if some of them are empty."""
     samples = np.random.default_rng(0).uniform(-0.5, 0.5, (600, 2)).astype(np.float32)
     batched = get_operator(backend)(
         samples,
         SHAPE,
         n_coils=N_COILS,
-        n_batchs=2,
+        n_batchs=len(scales),
         smaps=random_smaps(N_COILS, SHAPE),
     )
-    kspace = kspace_from_op(batched) * np.float32([1, 10])[:, None, None]
+    kspace = kspace_from_op(batched) * np.float32(scales)[:, None, None]
     kspace = to_interface(kspace, array_interface)
     x = get_optimizer(optim)(batched, kspace, damp=damp, max_iter=50)
     expected = cg(batched, kspace, damp=damp, max_iter=50, tol=1e-6)
     x, expected = (from_interface(a, array_interface) for a in (x, expected))
     for x_, expected_ in zip(x, expected, strict=True):
         npt.assert_allclose(x_, expected_, atol=1e-3 * abs(expected_).max())
+
+
+@mark.backend("finufft")
+def test_loss_integer_damp(operator, kspace):
+    """An integer damping regularizes as a float does."""
+    image = np.ones((N_COILS, *SHAPE), dtype=np.complex128)
+    expected = loss_l2_reg(image, operator, kspace, damp=2.0)
+    assert expected > loss_l2_reg(image, operator, kspace)
+    npt.assert_array_equal(loss_l2_reg(image, operator, kspace, damp=2), expected)
 
 
 @mark.parametrize("backend", param_backends("finufft", "cufinufft"))
