@@ -105,6 +105,18 @@ def test_check_band_hit_and_miss():
     assert valid
 
 
+def test_check_without_threshold():
+    """Without threshold, the peaks are measured but nothing is rejected."""
+    gradients, acq = make_sinusoid(), make_acq(bands=[HIT, MISS])
+    valid, peaks, peak_freqs = check_forbidden_bands(gradients, acq=acq)
+    assert valid is True
+
+    rejected, *expected = check_forbidden_bands(gradients, 0, acq)
+    assert rejected is False
+    np.testing.assert_array_equal(peaks, expected[0])
+    np.testing.assert_array_equal(peak_freqs, expected[1])
+
+
 @pytest.mark.parametrize("n_samples", [500, 501])
 @pytest.mark.parametrize("window", ["boxcar", "hann"])
 def test_check_matches_fourier_sum(n_samples, window):

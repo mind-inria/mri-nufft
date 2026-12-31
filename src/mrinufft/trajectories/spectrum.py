@@ -102,7 +102,7 @@ def compute_gradient_spectrum(
 
 def check_forbidden_bands(
     gradients: NDArray,
-    threshold: float,
+    threshold: float | None = None,
     acq: Acquisition | None = None,
     bands: Sequence[tuple[float, float]] | None = None,
     window: str | tuple = "boxcar",
@@ -117,9 +117,9 @@ def check_forbidden_bands(
     gradients : NDArray
         Gradients in T/m, with shape ``(n_shots, n_samples, dim)``, sampled at
         ``acq.raster_time``.
-    threshold : float
+    threshold : float, optional
         Largest amplitude accepted inside the bands, in T/m. The limit depends
-        on the scanner, hence no default value is provided.
+        on the scanner. If `None`, the peaks are measured without any constraint.
     acq : Acquisition, optional
         Acquisition configuration, providing the gradient raster time and the
         default bands. If `None`, the default acquisition is used.
@@ -134,7 +134,7 @@ def check_forbidden_bands(
     -------
     bool
         True if no amplitude is above ``threshold`` inside the bands, which is
-        always the case without any band.
+        always the case without any band or without threshold.
     peaks : NDArray
         Peak amplitudes in T/m, with shape ``(n_bands, n_shots, dim)``.
     peak_freqs : NDArray
@@ -185,4 +185,5 @@ def check_forbidden_bands(
         spectrum *= one_sided[:, None] / gain
         peaks[i] = spectrum.max(axis=-2)
         peak_freqs[i] = freqs[spectrum.argmax(axis=-2)]
-    return bool(np.all(peaks <= threshold)), peaks, peak_freqs
+    valid = threshold is None or bool(np.all(peaks <= threshold))
+    return valid, peaks, peak_freqs
