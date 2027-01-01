@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -324,9 +325,6 @@ def low_frequency(
     sampling and parallel reception MRI. 10th IEEE Sensor Array and Multichannel
     Signal Processing workshop, Jul 2018, Sheffield, United Kingdom. ⟨hal-01782428v1⟩
     """
-    # defer import to later to prevent circular import
-    from mrinufft import get_operator
-
     try:
         from skimage.filters import gaussian, threshold_otsu
         from skimage.morphology import convex_hull_image
@@ -337,33 +335,29 @@ def low_frequency(
             "or using `pip install scikit-image`."
         ) from err
 
-    k_space, samples, dc = _extract_kspace_center(
+    if isinstance(threshold, float | int):
+        threshold = (threshold,) * len(shape)
+    k_space, samples, _ = _extract_kspace_center(
         kspace_data=kspace_data,
         kspace_loc=traj,
         threshold=threshold,
-        density=density,
         window_fun=window_fun,
     )
-    logger.debug(
-        "low_frequency: extracted %d/%d k-space center samples (threshold=%s)",
-        samples.shape[0],
-        traj.shape[0],
-        threshold,
-    )
-    Smaps = get_operator(backend)(
-        samples,
-        shape,
-        n_coils=k_space.shape[-2],
-        squeeze_dims=True,
-    ).pinv_solver(k_space, max_iter=max_iter)
-    logger.debug(
-        "low_frequency: pinv_solver reconstruction done, shape=%s", Smaps.shape
-    )
-    SOS = np.linalg.norm(Smaps, axis=0)
+    width = np.asarray(shape)
+    if not callable(window_fun):
+        # The k-space vanishes outside of the threshold. The zeros up to twice this
+        # distance are kept, as they regularize the reconstruction.
+        # The cosine windows only use the first threshold.
+        per_axis = window_fun in ("ellipse", "rect")
+        support = np.asarray(threshold if per_axis else threshold[0])
+        width = 2 * np.ceil(2 * support * width).astype(int)
+    Smaps = _center_pinv(samples, shape, k_space, backend, width, max_iter)
+    Smaps = _fft_interpolate(Smaps, tuple(shape), complex_output=True)
     if isinstance(mask, np.ndarray):
         Smaps = Smaps * mask
         logger.debug("low_frequency: applied user-provided mask")
     elif isinstance(mask, bool) and mask:
+        SOS = np.linalg.norm(Smaps, axis=0)
         thresh = threshold_otsu(SOS)
         # Create convex hull from mask
         convex_hull = convex_hull_image(SOS > thresh)
@@ -374,20 +368,93 @@ def low_frequency(
     # Smooth out the sensitivity maps
     if np.sum(blurr_factor) > 0:
         if isinstance(blurr_factor, float | int):
-            blurr_factor = (blurr_factor,) * SOS.ndim
+            blurr_factor = (blurr_factor,) * len(shape)
         Smaps = gaussian(np.abs(Smaps), sigma=(0,) + blurr_factor) * np.exp(
             1j * np.angle(Smaps)
         )
         logger.debug(
             "low_frequency: applied gaussian smoothing, sigma=%s", blurr_factor
         )
-    # Re-normalize the sensitivity maps
-    if np.any(mask) or np.sum(blurr_factor) > 0:
-        # ReCalculate SOS with a minor eps to ensure divide by 0 is ok
-        SOS = np.linalg.norm(Smaps, axis=0) + 1e-10
-    Smaps = Smaps / SOS
-    logger.debug("low_frequency: normalized by sum-of-squares")
-    return Smaps
+    return _normalize_rss(Smaps)
+
+
+def _normalize_rss(smaps):
+    """Scale the maps to a unit root-sum-of-squares over the coils (first axis).
+
+    The voxels where all the coils are zero are left as is.
+    """
+    xp = get_array_module(smaps)
+    rss = xp.linalg.norm(smaps, axis=0, keepdims=True)
+    return smaps / xp.where(rss == 0, 1, rss)
+
+
+def _center_pinv(
+    traj: NDArray,
+    shape: tuple[int, ...],
+    kspace_data: NDArray,
+    backend: str,
+    width: int | NDArray,
+    max_iter: int,
+) -> NDArray:
+    """Reconstruct the center of the k-space on the smallest grid holding it.
+
+    Shared by all the non-Cartesian smaps methods. The samples outside of the
+    center are discarded, and the other ones are rescaled to the small grid.
+
+    Parameters
+    ----------
+    traj : NDArray
+        The trajectory of the samples, in [-0.5, 0.5[.
+    shape : tuple of int
+        The shape of the full image.
+    kspace_data : NDArray
+        The k-space data, shape ``(n_coils, n_samples)``.
+    backend : str
+        The backend used for the NUFFT operator.
+    width : int or NDArray
+        Width of the center of the k-space along each dimension, in grid points.
+    max_iter : int
+        The max iterations for the internal `pinv` computation.
+
+    Returns
+    -------
+    NDArray
+        The images on the same field of view as `shape`, with ``min(shape, width)``
+        voxels.
+    """
+    # defer import to later to prevent circular import
+    from mrinufft import get_operator
+
+    kspace_data, samples, _ = _extract_kspace_center(
+        kspace_data=kspace_data,
+        kspace_loc=traj,
+        threshold=width / np.asarray(shape) / 2,
+        window_fun="rect",
+    )
+    grid = np.minimum(shape, width)
+    logger.debug(
+        "center_pinv: %d/%d samples in the center, reconstructed on a grid %s -> %s",
+        samples.shape[0],
+        traj.shape[0],
+        shape,
+        grid,
+    )
+    xp = get_array_module(samples)
+    samples = samples * xp.asarray(shape / grid, dtype=samples.dtype)
+
+    n_coils = kspace_data.shape[-2]
+    operator_class = get_operator(backend)
+    kwargs = {}
+    # A single transform is too small for the threads of the CPU backends.
+    if "n_trans" in inspect.signature(operator_class).parameters:
+        kwargs["n_trans"] = n_coils
+    return operator_class(
+        samples,
+        tuple(int(g) for g in grid),
+        n_coils=n_coils,
+        squeeze_dims=True,
+        **kwargs,
+    ).pinv_solver(kspace_data, max_iter=max_iter)
 
 
 def _nufft_calibration_kspace(
@@ -395,15 +462,14 @@ def _nufft_calibration_kspace(
     shape: tuple[int, ...],
     kspace_data: NDArray,
     backend: str,
-    density: NDArray | None,
     max_iter: int,
     calib_width: int | tuple[int, ...],
 ) -> NDArray:
     """Reconstruct the calibration region and bring it back to Cartesian k-space.
 
     Shared by all calibration-based (ESPIRiT-like) non-Cartesian smaps methods:
-    extract the central k-space samples, reconstruct a low-resolution image
-    with them, and re-grid it to Cartesian k-space via FFT.
+    reconstruct a low-resolution image from the samples up to `calib_width` grid
+    points away from the center, and re-grid it to Cartesian k-space via FFT.
 
     Parameters
     ----------
@@ -415,8 +481,6 @@ def _nufft_calibration_kspace(
         The k-space data.
     backend : str
         The backend used for the NUFFT operator.
-    density : NDArray, optional
-        The density compensation weights.
     max_iter : int
         The max iterations for the internal `pinv` computation.
     calib_width : int or tuple of int
@@ -425,36 +489,13 @@ def _nufft_calibration_kspace(
     Returns
     -------
     NDArray
-        The calibration region, on a Cartesian k-space grid, shape
-        ``(n_coils, *shape)``.
+        The center of the Cartesian k-space, containing the calibration region:
+        twice its width, or `shape` if it is smaller.
     """
-    # defer import to later to prevent circular import
-    from mrinufft import get_operator
-
-    k_space, samples, dc = _extract_kspace_center(
-        kspace_data=kspace_data,
-        kspace_loc=traj,
-        threshold=tuple(float(sh) for sh in calib_width / np.asarray(shape)),
-        density=density,
-        window_fun="rect",
+    low_res_img = _center_pinv(
+        traj, shape, kspace_data, backend, 2 * np.asarray(calib_width), max_iter
     )
-    logger.debug(
-        "calibration: extracted %d/%d samples for calib_width=%s",
-        samples.shape[0],
-        traj.shape[0],
-        calib_width,
-    )
-    central_kspace_img = get_operator(backend)(
-        samples,
-        shape,
-        n_coils=k_space.shape[-2],
-        squeeze_dims=True,
-    ).pinv_solver(k_space, max_iter=max_iter)
-    logger.debug(
-        "calibration: reconstructed low-res image, shape=%s", central_kspace_img.shape
-    )
-
-    return fft(central_kspace_img, dims=len(shape))
+    return fft(low_res_img, dims=len(shape))
 
 
 def _kernel_mask(kernel_width, kernel_shape, xp):
@@ -835,12 +876,13 @@ def _outer_window(window_1d, shape, xp, dtype):
     return win.astype(dtype, copy=False)
 
 
-def _fft_interpolate(arr, out_shape, xp, window=False, complex_output=False):
+def _fft_interpolate(arr, out_shape, window=False, complex_output=False):
     """Interpolate the last axes of an array via periodic sinc interpolation.
 
     Implements Lobos et al. Sec. IV-D with zero-padded FFTs: crop/zero-pad
     the (centered) spectrum along the last ``len(out_shape)`` axes, then
-    invert.
+    invert. The center of the image is preserved, except from an odd to an
+    even size (see `_crop_or_pad`).
 
     Parameters
     ----------
@@ -850,8 +892,6 @@ def _fft_interpolate(arr, out_shape, xp, window=False, complex_output=False):
     out_shape : tuple of int
         Target (higher-resolution) shape for the last ``len(out_shape)``
         axes.
-    xp : module
-        Array module (``numpy`` or ``cupy``) to compute with.
     window : bool, optional
         If True, apply a Hamming apodization (`_hamming_window`) to the
         low-res spectrum before zero-padding trading a little
@@ -868,22 +908,21 @@ def _fft_interpolate(arr, out_shape, xp, window=False, complex_output=False):
         The interpolated array, with its last ``len(out_shape)`` axes
         replaced by `out_shape`.
     """
+    xp = get_array_module(arr)
     ndim = len(out_shape)
-    axes = tuple(range(-ndim, 0))
     in_shape = arr.shape[-ndim:]
+    if in_shape == out_shape and not window:
+        return arr if complex_output else xp.real(arr)
     # Promote to the matching complex dtype (e.g. complex64 for float32 or
     # complex64 input) rather than `complex`, which numpy/cupy always
     # resolve to complex128 and would silently double memory/compute.
     complex_dtype = xp.result_type(arr.dtype, xp.complex64)
-    k = xp.fft.fftshift(
-        xp.fft.fftn(arr.astype(complex_dtype), axes=axes, norm="ortho"), axes=axes
-    )
+    k = fft(arr.astype(complex_dtype), dims=ndim)
     if window:
         k = k * _outer_window(_hamming_window, in_shape, xp, k.real.dtype)
     k = _crop_or_pad(k, arr.shape[:-ndim] + out_shape)
-    out = xp.fft.ifftn(xp.fft.ifftshift(k, axes=axes), axes=axes, norm="ortho")
     scale = float(np.sqrt(np.prod(out_shape) / np.prod(in_shape)))
-    out = out * scale
+    out = ifft(k, dims=ndim) * scale
     return out if complex_output else xp.real(out)
 
 
@@ -1203,8 +1242,13 @@ def _decim_and_interpolate(xp, shape, decim, calib_width, compute_fn, kspace, n_
         cim = num / xp.where(den == 0, 1, den)
         Smaps = Smaps * xp.exp(1j * xp.angle(cim))
 
-        Smaps = _fft_interpolate(Smaps, shape, xp, window=True, complex_output=True)
-        eig = _fft_interpolate(eig, shape, xp, window=True)
+        # The maps have a unit norm at every voxel. The (windowed, periodic)
+        # interpolation preserves the relative coil pattern but not this norm,
+        # which would shade the reconstructions.
+        Smaps = _normalize_rss(
+            _fft_interpolate(Smaps, shape, window=True, complex_output=True)
+        )
+        eig = _fft_interpolate(eig, shape, window=True)
         logger.debug(
             "decim_and_interpolate: phase-referenced and interpolated back to %s", shape
         )
@@ -1239,7 +1283,7 @@ def espirit(
     ${espirit_pisco_ref}
     """
     central_kspace = _nufft_calibration_kspace(
-        traj, shape, kspace_data, backend, density, max_iter, calib_width
+        traj, shape, kspace_data, backend, max_iter, calib_width
     )
     return cartesian_espirit(
         central_kspace,
@@ -1313,12 +1357,6 @@ def cartesian_espirit(
     Smaps, max_eig = _decim_and_interpolate(
         xp, shape, decim, calib_width, compute, kspace, n_coils
     )
-    if decim > 1:
-        # ESPIRiT maps are unit-norm eigenvectors at every voxel: the
-        # (windowed, periodic) interpolation preserves the relative coil
-        # pattern but not this norm, which would shade the reconstructions.
-        rss = xp.linalg.norm(Smaps, axis=0, keepdims=True)
-        Smaps = Smaps / xp.where(rss == 0, 1, rss)
     # `crop` measures the gap to the *ideal* extreme eigenvalue
     # so that the two functions share the same default:
     # x is outside the image support when that gap exceeds `crop`.
@@ -1362,7 +1400,7 @@ def pisco(
     ${espirit_pisco_ref}
     """
     central_kspace = _nufft_calibration_kspace(
-        traj, shape, kspace_data, backend, density, max_iter, calib_width
+        traj, shape, kspace_data, backend, max_iter, calib_width
     )
     return cartesian_pisco(
         central_kspace,
@@ -1430,7 +1468,7 @@ def cartesian_pisco(
     # nullspace vector of H(x), i.e. eigenvector of the smallest eigenvalue
     # of G(x) (Eq. 9-11).
     def compute(kspace, target_shape, low_res_img=None):
-        Smaps, min_eig, calib = _subspace_gram_eig(
+        return _subspace_gram_eig(
             kspace,
             target_shape,
             n_coils,
@@ -1442,10 +1480,6 @@ def cartesian_pisco(
             mode="min",
             v0=low_res_img,
         )
-        den = xp.sqrt(xp.sum(xp.abs(Smaps) ** 2, axis=0))
-        den = xp.where(den == 0, 1, den)
-        Smaps = Smaps / den
-        return Smaps, min_eig, calib
 
     Smaps, min_eig = _decim_and_interpolate(
         xp, shape, decim, calib_width, compute, kspace, n_coils
