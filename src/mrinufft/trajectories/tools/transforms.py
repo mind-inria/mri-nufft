@@ -254,7 +254,7 @@ def orient(
 
     # Rotate initial trajectory
     for i, direction in enumerate(directions):
-        rotation = Rv(axis_vector, direction, normalize=False).T
+        rotation = Rv(axis_vector, direction).T
         new_trajectory[i] = trajectory @ rotation
 
     return new_trajectory.reshape((directions.shape[0] * Nc, Ns, 3))

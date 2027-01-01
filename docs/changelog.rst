@@ -63,6 +63,9 @@ Fixes
 
 - Siemens raw data shifts are returned in the logical read, phase and slice axes
   for reconstruction, instead of the patient Sag, Cor and Tra axes.
+- :func:`~mrinufft.trajectories.precess` mirrored the shots oriented opposite to its
+  ``axis``: ``Rv`` returned a reflection instead of a rotation for opposite vectors,
+  and was inaccurate close to them.
 - The ``"svd"`` off-resonance interpolators computed on the GPU, from a field map
   on the GPU, were wrong with the default number of interpolators (:gh:`455`).
 - The ``cartesian`` operator has the same scale as the NUFFT backends: its outputs

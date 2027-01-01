@@ -5,7 +5,9 @@ import pytest
 from pytest import fixture
 from scipy.spatial import cKDTree
 from mrinufft.trajectories.inits.wave_caipi import initialize_3D_wave_caipi
+from mrinufft.trajectories.maths.rotations import Rv
 from mrinufft.trajectories.projection import project_trajectory
+from mrinufft.trajectories.tools.transforms import precess
 from mrinufft.trajectories.utils import (
     Acquisition,
     compute_gradients_and_slew_rates,
@@ -95,6 +97,44 @@ def test_project_trajectory_satisfies_constraints(violating_trajectory):
     np.testing.assert_array_equal(projected[:, 0], 0)
     assert np.max(np.linalg.norm(gradients, axis=-1)) <= acq.gmax
     assert np.max(np.linalg.norm(slew_rates, axis=-1)) <= acq.smax
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("v1", [[1, 0, 0], [0, 0, 1], [1, -2, 3]])
+@pytest.mark.parametrize("gap", [0, 1e-10, 1e-8, 1e-7, 1e-4, 1, 3, np.pi])
+def test_Rv_is_a_rotation(v1, gap, dtype):
+    """Rv gives a rotation from v1 to v2, even for (nearly) opposite vectors."""
+    v1 = np.array(v1) / np.linalg.norm(v1)
+    orthogonal = np.cross(v1, [0.6, 0.8, 0])
+    orthogonal /= np.linalg.norm(orthogonal)
+    v2 = -np.cos(gap) * v1 + np.sin(gap) * orthogonal  # `gap` rad from -v1
+    v1, v2 = v1.astype(dtype), v2.astype(dtype)
+
+    rotation = Rv(v1, v2)
+    np.testing.assert_allclose(rotation @ rotation.T, np.identity(3), atol=1e-12)
+    np.testing.assert_allclose(np.linalg.det(rotation), 1)
+    np.testing.assert_allclose(rotation @ v1, v2, atol=2e-7)
+    np.testing.assert_allclose(np.trace(rotation), 1 - 2 * np.cos(gap), atol=1e-6)
+
+
+def test_precess_preserves_handedness():
+    """No shot is mirrored by precess, including toward the opposite of the axis."""
+    t = np.linspace(0, 1, 16)
+    helix = np.stack([np.cos(9 * t) * t, np.sin(9 * t) * t, t], axis=-1)[None] / 4
+    shots = precess(helix, 20, axis=2)
+    handedness = np.linalg.det(shots[:, [4, 9, 15]])
+    np.testing.assert_allclose(handedness, np.linalg.det(helix[0, [4, 9, 15]]))
+
+
+def test_precess_normalizes_single_precision_axis():
+    """Rotations preserve lengths when the inferred axis has single precision."""
+    trajectory = np.array([[[0.1, 0.2, 0.3], [0.3, 0.4, 0.5]]], dtype=np.float32)
+    shots = precess(trajectory, 5)
+    np.testing.assert_allclose(
+        np.linalg.norm(shots, axis=-1),
+        np.broadcast_to(np.linalg.norm(trajectory.astype(float), axis=-1), (5, 2)),
+        rtol=1e-12,
+    )
 
 
 # Samples from the reference output of https://github.com/BioMaps-MRI/AZTEK

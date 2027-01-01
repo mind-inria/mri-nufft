@@ -96,11 +96,9 @@ def Rv(
 ) -> NDArray:
     """Initialize 3D rotation matrix from two vectors.
 
-    Initialize a 3D rotation matrix from two vectors using Rodrigues's rotation
-    formula. Note that the rotation is carried around the axis orthogonal to both
-    vectors from the origin, and therefore is undetermined when both vectors
-    are colinear. While this case is handled manually, close cases might result
-    in approximative behaviors.
+    The rotation is the smallest one bringing `v1` to `v2`, carried around the axis
+    orthogonal to both vectors. That axis is undetermined when the vectors are
+    opposite, in which case one of the axes orthogonal to `v1` is selected.
 
     Parameters
     ----------
@@ -109,7 +107,7 @@ def Rv(
     v2 : NDArray
         Target vector.
     eps : float, optional
-        Tolerance to consider two vectors as colinear. The default is 1e-8.
+        Tolerance to consider two vectors as opposite. The default is 1e-8.
     normalize : bool, optional
         Normalize the vectors. The default is True.
 
@@ -118,17 +116,21 @@ def Rv(
     NDArray
         3D rotation matrix.
     """
-    # Check for colinearity, not handled by Rodrigues' coefficients
-    if nl.norm(np.cross(v1, v2)) < eps:
-        sign = np.sign(np.dot(v1, v2))
-        return sign * np.identity(3)
-
+    v1, v2 = np.asarray(v1, dtype=float), np.asarray(v2, dtype=float)
     if normalize:
-        v1, v2 = v1 / np.linalg.norm(v1), v2 / np.linalg.norm(v2)
-    cos_theta = np.dot(v1, v2)
-    v3 = np.cross(v1, v2)
-    cross_matrix = np.cross(v3, np.identity(v3.shape[0]) * -1)
-    return np.identity(3) + cross_matrix + cross_matrix @ cross_matrix / (1 + cos_theta)
+        v1, v2 = v1 / nl.norm(v1), v2 / nl.norm(v2)
+
+    # Select the direction halfway between both vectors
+    halfway = v1 + v2
+    if nl.norm(halfway) < eps:
+        # Opposite vectors: use any direction orthogonal to v1
+        halfway = np.cross(v1, np.identity(3)[np.argmin(np.abs(v1))])
+    halfway = halfway / nl.norm(halfway)
+
+    # Compose half-turns around v1 (unchanged) then halfway (bringing v1 to v2)
+    half_turn_v1 = 2 * np.outer(v1, v1) - np.identity(3)
+    half_turn_halfway = 2 * np.outer(halfway, halfway) - np.identity(3)
+    return half_turn_halfway @ half_turn_v1
 
 
 def Ra(vector: NDArray, theta: float) -> NDArray:
