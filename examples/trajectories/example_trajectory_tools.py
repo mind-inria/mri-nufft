@@ -669,6 +669,54 @@ show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_
 
 
 # %%
+# Orient
+# ------
+#
+# A method to duplicate a trajectory while orienting it toward
+# each of the provided directions. It generalizes the strategy of 3D
+# radial trajectories to any kind of base shot, by using
+# the end points of any 3D radial trajectory (Wong, Park, golden means,
+# phyllotaxis, AZTEK etc.) as directions over the k-space sphere.
+#
+# Arguments:
+#
+# - ``trajectory (array)``: array of k-space coordinates of
+#   size :math:`(N_c, N_s, N_d)`
+# - ``directions (array)``: array of directions of size :math:`(N_r, 3)`,
+#   automatically normalized.
+# - ``axis (int, array)``: axis selected for alignment reference
+#   when rotating the trajectory, generally corresponding to the shot
+#   direction for single shot ``trajectory`` inputs. See ``precess``.
+#   ``(default None)``
+#
+# Note that the 3D cone used below points toward the :math:`k_x`-axis but
+# ends on its side, so ``axis=0`` is required to align the cone itself
+# rather than its last sample.
+#
+
+directions = mt.initialize_3D_aztek_radial(Nc, 2, in_out=in_out)[:, -1]
+trajectory = mt.orient(single_trajectories["3D Cones"], directions, axis=0)
+show_trajectory(trajectory, figure_size=figure_size, one_shot=one_shot)
+
+# %%
+# The same base shot can therefore be distributed according to the
+# different 3D radial structures available.
+#
+
+radial_directions = {
+    "Golden means": mt.initialize_3D_golden_means_radial(Nc, 2, in_out=in_out),
+    "Phyllotaxis": mt.initialize_3D_phyllotaxis_radial(Nc, 2, in_out=in_out),
+    "Wong": mt.initialize_3D_wong_radial(Nc, 2, in_out=in_out),
+    "AZTEK": mt.initialize_3D_aztek_radial(Nc, 2, in_out=in_out),
+}
+arguments = list(radial_directions)
+function = lambda x: mt.orient(
+    single_trajectories["3D Cones"], radial_directions[x][:, -1], axis=0
+)
+show_trajectories(function, arguments, one_shot=one_shot, subfig_size=subfigure_size)
+
+
+# %%
 # Conify
 # ------
 #

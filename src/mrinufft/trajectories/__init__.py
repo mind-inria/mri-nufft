@@ -37,6 +37,7 @@ from .inits.lissajous import initialize_2D_lissajous, initialize_2D_polar_lissaj
 from .inits.propeller import initialize_2D_propeller
 from .inits.radial import (
     initialize_2D_radial,
+    initialize_3D_aztek_radial,
     initialize_3D_golden_means_radial,
     initialize_3D_park_radial,
     initialize_3D_phyllotaxis_radial,
@@ -76,6 +77,7 @@ __all__ += [
     "initialize_2D_vds_spiral",
     "initialize_2D_waves",
     "initialize_3D_annular_shells",
+    "initialize_3D_aztek_radial",
     "initialize_3D_cones",
     "initialize_3D_eccentric",
     "initialize_3D_floret",
@@ -107,6 +109,7 @@ from .tools.random import get_random_loc_1d, stack_random
 from .tools.transforms import (
     conify,
     duplicate_along_axes,
+    orient,
     oversample,
     precess,
     radialize_center,
@@ -122,6 +125,7 @@ __all__ += [
     "get_grappa_caipi_positions",
     "get_packing_spacing_positions",
     "get_random_loc_1d",
+    "orient",
     "oversample",
     "precess",
     "prewind",
