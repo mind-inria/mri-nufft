@@ -33,7 +33,8 @@ New features
   :func:`~mrinufft.display.display_gradient_spectrum` give the frequency content of
   the gradients, and :func:`~mrinufft.trajectories.check_forbidden_bands` detects
   the forbidden frequency bands, that can be set with the new ``forbidden_bands``
-  of :class:`~mrinufft.trajectories.Hardware` (:gh:`347`).
+  of :class:`~mrinufft.trajectories.Hardware`. They are set for the new
+  ``SiemensGradient.MAGNETOM_7T`` (:gh:`347`).
 
 Improvements
 ^^^^^^^^^^^^

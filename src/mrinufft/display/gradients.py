@@ -16,9 +16,9 @@ from .config import displayConfig
 from mrinufft.trajectories.spectrum import compute_gradient_spectrum
 from mrinufft.trajectories.utils import (
     Acquisition,
+    _check_frequency_bands,
     compute_gradients_and_slew_rates,
     convert_trajectory_to_gradients,
-    normalize_frequency_bands,
 )
 
 
@@ -319,7 +319,6 @@ def display_gradient_spectrum(
     acq: Acquisition | None = None,
     bands: Sequence[tuple[float, float]] | None = None,
     max_freq: float | None = None,
-    window: str | tuple = "boxcar",
 ) -> Sequence[Axes] | NDArray:
     """Display the amplitude spectrum of the gradients, and the forbidden bands.
 
@@ -344,10 +343,6 @@ def display_gradient_spectrum(
     max_freq : float, optional
         Largest frequency displayed, in Hz. If `None`, it is 3 kHz, or more to
         show all the bands, and at most the Nyquist frequency.
-    window : str or tuple, optional
-        Window applied over time, see
-        :func:`mrinufft.trajectories.compute_gradient_spectrum`.
-        The default is `"boxcar"`.
 
     Returns
     -------
@@ -360,7 +355,7 @@ def display_gradient_spectrum(
     mrinufft.trajectories.check_forbidden_bands
     """
     acq = acq or Acquisition.default
-    bands = normalize_frequency_bands(
+    bands = _check_frequency_bands(
         acq.hardware.forbidden_bands if bands is None else bands
     )
 
@@ -380,7 +375,7 @@ def display_gradient_spectrum(
     # Pad with zeros to get smooth curves
     gradients, _ = convert_trajectory_to_gradients(trajectory[list(shot_ids)], acq)
     freqs, spectrum = compute_gradient_spectrum(
-        gradients, acq, n_fft=8 * gradients.shape[1], window=window
+        gradients, acq, n_fft=8 * gradients.shape[1]
     )
     if max_freq is None:
         max_freq = max([3000.0, *(1.1 * high for _, high in bands)])
