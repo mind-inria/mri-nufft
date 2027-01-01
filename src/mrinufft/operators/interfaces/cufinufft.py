@@ -1331,7 +1331,7 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
         max_iter: int default 10
             the number of iterations for density estimation
         osf: float or int
-            The oversampling factor the volume shape
+            The oversampling factor of the grid, relative to the volume shape
         normalize: bool
             Whether to normalize the density compensation.
             We normalize such that the energy of PSF = 1
@@ -1340,13 +1340,18 @@ class MRICufiNUFFT(_GramOpGpuMixin, FourierOperatorBase, _ToggleGradPlanMixin):
             raise ValueError(
                 "cufinufft is not available, cannot estimate the density compensation"
             )
+        # Without FFT, `shape` is the grid, and `upsampfac` and `eps` only set the
+        # kernel: here 2 / FOV wide, i.e. 2 * osf cells.
+        grid_kwargs = kwargs | {
+            "upsampfac": 2,
+            "eps": 10.0 ** (1 - round(2 * osf)),
+            "gpu_spreadinterponly": 1,
+            "gpu_kerevalmeth": 0,
+        }
         grid_op = cls(
             samples=kspace_loc,
-            shape=volume_shape,
-            upsampfac=osf,
-            gpu_spreadinterponly=1,
-            gpu_kerevalmeth=0,
-            **kwargs,
+            shape=tuple(int(osf * s) for s in volume_shape),
+            **grid_kwargs,
         )
         density_comp = cp.ones(kspace_loc.shape[0], dtype=grid_op.cpx_dtype)
         for _ in range(max_iter):
