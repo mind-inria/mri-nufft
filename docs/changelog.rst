@@ -24,6 +24,11 @@ New features
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
+- New 3D radial trajectory :func:`~mrinufft.trajectories.initialize_3D_aztek_radial`
+  reproducing AZTEK (Boucneau et al., 2021) and its reference implementation
+  (:gh:`106`).
+- New tool :func:`~mrinufft.trajectories.orient` to orient any base shot toward a
+  set of directions, such as the end points of any 3D radial trajectory (:gh:`106`).
 
 Improvements
 ^^^^^^^^^^^^
@@ -44,6 +49,14 @@ Improvements
   gradient instead of a fixed one, and converges as fast as ``lsqr``. Its ``tol`` is
   now relative to the initial gradient, and it starts from ``x0`` without ``x_init``,
   as documented (:gh:`464`).
+- :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` keep their scalars
+  on the host, and compute their norms with the whole GPU: small problems and large
+  volumes are faster on the GPU (:gh:`465`).
+- :func:`~mrinufft.extras.espirit` and :func:`~mrinufft.extras.pisco` reconstruct
+  the calibration region on a grid of twice its width instead of the full image,
+  which is faster and needs less memory (:gh:`461`).
+- :func:`~mrinufft.extras.low_frequency` does its reconstruction on a grid of the
+  resolution set by ``threshold``, then interpolates the maps (:gh:`462`).
 
 Fixes
 ^^^^^
@@ -68,6 +81,15 @@ Fixes
   for single precision data (:gh:`466`).
 - The gradient with respect to the trajectory was computed half a voxel off along the
   dimensions of odd size (:gh:`467`).
+- :func:`~mrinufft.extras.lsqr` accepts ``damp`` with several batches, and ``lsqr``
+  and ``lsmr`` do not modify ``x_init`` anymore (:gh:`465`).
+- :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` returned the initial
+  guess for all the batches if one of them was empty (:gh:`465`).
+- :func:`~mrinufft.extras.loss_l2_reg` ignored an integer ``damp`` (:gh:`465`).
+- With ``decim > 1``, the maps of :func:`~mrinufft.extras.espirit` and
+  :func:`~mrinufft.extras.pisco` were shifted by a fraction of a voxel along the
+  dimensions of odd size, and those of ``pisco`` were not normalized (:gh:`462`).
+
 
 1.7.0 (2026-12-03)
 ------------------
