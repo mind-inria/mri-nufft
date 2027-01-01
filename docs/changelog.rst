@@ -24,6 +24,11 @@ New features
 
 - The ``mlx-nufft`` backend supports autodiff with respect to the data and the
   trajectory, as ``finufft`` does (:gh:`447`).
+- :func:`~mrinufft.io.pulseq_gre` stores the readout only once, along with one rotation
+  per shot, when the shots are rotations of the same one. It requires a version of
+  PyPulseq that provides ``make_rotation``, and ``use_rotations=False`` disables it.
+  :func:`~mrinufft.io.detect_trajectory_rotations` finds these rotations (:gh:`373`).
+- :func:`~mrinufft.io.pulseq_gre` accepts 2D trajectories (:gh:`441`).
 - New 3D radial trajectory :func:`~mrinufft.trajectories.initialize_3D_aztek_radial`
   reproducing AZTEK (Boucneau et al., 2021) and its reference implementation
   (:gh:`106`).
@@ -78,6 +83,9 @@ Fixes
   for single precision data (:gh:`466`).
 - The gradient with respect to the trajectory was computed half a voxel off along the
   dimensions of odd size (:gh:`467`).
+- :func:`~mrinufft.io.pulseq_gre` wrote the gradients in T/m instead of Hz/m, making
+  them smaller by a factor gamma. Trajectories exceeding the hardware limits now raise
+  an error (:gh:`441`).
 - :func:`~mrinufft.extras.lsqr` accepts ``damp`` with several batches, and ``lsqr``
   and ``lsmr`` do not modify ``x_init`` anymore (:gh:`465`).
 - :func:`~mrinufft.extras.lsqr` and :func:`~mrinufft.extras.lsmr` returned the initial

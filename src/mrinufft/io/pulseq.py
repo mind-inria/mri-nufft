@@ -17,6 +17,7 @@ from mrinufft.trajectories.utils import (
     Acquisition,
     Hardware,
     convert_trajectory_to_gradients,
+    unnormalize_trajectory,
 )
 
 from mrinufft.trajectories.gradients import (
@@ -158,6 +159,72 @@ def _acq2opts(acq: Acquisition) -> "pp.Opts":
     return system
 
 
+def detect_trajectory_rotations(
+    trajectory: NDArray, rtol: float = 1e-6, atol: float = 1e-8
+) -> tuple[NDArray, NDArray | None]:
+    """Find proper rotations mapping the first shot onto every shot.
+
+    Parameters
+    ----------
+    trajectory : NDArray
+        Shots of shape ``(n_shots, n_samples, 2 or 3)`` in a common coordinate
+        system. Rotations are about the origin, not about the shot centroid.
+    rtol, atol : float, optional
+        Relative and absolute tolerances for the per-sample reconstruction.
+
+    Returns
+    -------
+    base : NDArray
+        The first shot, padded with a zero z coordinate for 2D inputs.
+    rotations : NDArray or None
+        Proper 3-by-3 matrices, with ``shot = base @ rotation.T``. If any shot
+        cannot be reconstructed within the tolerances, returns None instead.
+    """
+    trajectory = np.asarray(trajectory)
+    if (
+        trajectory.ndim != 3
+        or trajectory.shape[0] == 0
+        or trajectory.shape[1] == 0
+        or trajectory.shape[2] not in (2, 3)
+        or not np.isfinite(trajectory).all()
+    ):
+        raise ValueError("trajectory must contain finite, non-empty 2D or 3D shots")
+    if rtol < 0 or atol < 0:
+        raise ValueError("rotation tolerances must be non-negative")
+    if trajectory.shape[-1] == 2:
+        trajectory = np.pad(trajectory, ((0, 0), (0, 0), (0, 1)))
+    base = trajectory[0]
+    rotations = [np.eye(3)]
+    for shot in trajectory[1:]:
+        u, _, vh = np.linalg.svd(base.T @ shot)
+        correction = np.eye(3)
+        correction[-1, -1] = np.linalg.det(u @ vh)
+        rotation = (u @ correction @ vh).T
+        if not np.allclose(base @ rotation.T, shot, rtol=rtol, atol=atol):
+            return base, None
+        rotations.append(rotation)
+    return base, np.asarray(rotations)
+
+
+def _get_rotation_events(
+    trajectory: NDArray, acq: Acquisition
+) -> list[SimpleNamespace] | None:
+    """Get the rotation event of each shot, or None if they cannot be used."""
+    pp = _import_pypulseq()
+    if not hasattr(pp, "make_rotation"):
+        logger.info(
+            "This version of PyPulseq does not support the rotation extension: "
+            "the gradients of every shot are stored."
+        )
+        return None
+    _, rotations = detect_trajectory_rotations(unnormalize_trajectory(trajectory, acq))
+    if rotations is None:
+        logger.info("The shots are not rotations of the first one: store all of them.")
+        return None
+    logger.info("Using the Pulseq rotation extension for the trajectory readouts.")
+    return [pp.make_rotation(rot_matrix=rotation) for rotation in rotations]
+
+
 def pulseq_gre(
     trajectory: NDArray | tuple[NDArray, NDArray, NDArray],
     TR: float,
@@ -169,14 +236,16 @@ def pulseq_gre(
     grad_spoil_factor: float = 2.0,
     acq: Acquisition | None = None,
     connect_method: GradientSolver = "auto",
+    use_rotations: bool = True,
 ):
     """Create a Pulseq 3D-GRE sequence for arbitrary trajectories.
 
     Parameters
     ----------
     trajectory : np.ndarray
-        The k-space trajectory as a numpy array of shape (n_shots, n_samples, 3),
+        The k-space trajectory as a numpy array of shape (n_shots, n_samples, 2 or 3),
         where the last dimension corresponds to the x, y, and z coordinates in k-space.
+        The z coordinate is set to 0 for 2D trajectories.
     TR: float
         The repetition time in milliseconds (ms).
     TE: float
@@ -207,6 +276,12 @@ def pulseq_gre(
     system : pypulseq.Opts, optional
         The system options for the Pulseq sequence. Default is `pp.Opts.default`.
 
+    use_rotations: bool, optional
+        Write the readout only once, along with one rotation per shot, when all the
+        shots are rotations of the first one. It makes the sequence file smaller, but
+        requires a PyPulseq version providing ``make_rotation``, and a scanner
+        interpreter supporting the Pulseq rotation extension. Default is True.
+
     Notes
     -----
     The  Sequence cycle can be summarized as follows:
@@ -220,6 +295,11 @@ def pulseq_gre(
     4. Gradient spoilers
     5. Delay to sync the next TR
 
+    When all shots are rotations of the first one in physical k-space, see
+    `detect_trajectory_rotations`, the readout is stored once and each shot refers to
+    it with the Pulseq rotation extension. The prephasers and spoilers are different
+    for each shot, and are stored in separate blocks. Otherwise, or if PyPulseq does
+    not provide ``make_rotation``, the gradients of every shot are stored.
 
     If `gre_2D` is True, the sequence will be a 2D GRE sequence, and the slice
     thickness will be determined as :math:`(FOV[2] / img_size[2]) *
@@ -265,9 +345,21 @@ def pulseq_gre(
     seq.set_definition("TE", TE)
     seq.set_definition("FA", FA)
 
+    rotations = None
     if isinstance(trajectory, tuple | list):
         prephase_grad, traj_grad, spoiler_grad = trajectory
     else:
+        if trajectory.shape[-1] == 2:
+            trajectory = np.pad(trajectory, ((0, 0), (0, 0), (0, 1)))
+        if use_rotations and len(trajectory) > 1:
+            rotations = _get_rotation_events(trajectory, acq)
+        if rotations is not None:
+            # The ADC lasts one raster longer than the readout gradients: hold the last
+            # gradient during that time, to keep the ADC within the rotated block.
+            last_step = trajectory[:, -1:] - trajectory[:, -2:-1]
+            trajectory = np.concatenate(
+                [trajectory, trajectory[:, -1:] + last_step], axis=1
+            )
         traj_grad, _ = convert_trajectory_to_gradients(trajectory, acq)
         prephase_grad, spoiler_grad = get_prephasors_and_spoilers(
             trajectory,
@@ -280,14 +372,16 @@ def pulseq_gre(
     skip_start = prephase_grad.shape[1]
     skip_end = spoiler_grad.shape[1]
 
-    traj_length = full_grads.shape[1] - skip_start - skip_end + 1
+    traj_length = full_grads.shape[1] - skip_start - skip_end
+    if rotations is None:
+        traj_length += 1
     shot_duration = system.grad_raster_time * traj_length  # in seconds
     adc = pp.make_adc(
         num_samples=round(shot_duration / system.adc_raster_time),
         system=system,
         # duration=shot_duration,
         dwell=system.adc_raster_time,
-        delay=skip_start * system.grad_raster_time,
+        delay=0 if rotations is not None else skip_start * system.grad_raster_time,
     )
 
     # Add a spoiler gradient that move to twice the edge of k-space in the x direction.
@@ -307,24 +401,52 @@ def pulseq_gre(
     )
 
     rf_phase = 0.0
-    for grad_xyz in full_grads:
+
+    # The gradient solvers reach the hardware limits up to their own accuracy, which
+    # is around 1e-4 for osqp.
+    tolerance = 1 + 1e-3
+    gamma = float(acq.gamma)
+    max_grad = acq.gmax * gamma * tolerance  # Hz/m
+    max_slew = acq.smax * gamma * tolerance  # Hz/m/s
+
+    def make_grads(waveform, first, last):
+        # Gradients are in T/m, while pypulseq expects Hz/m.
+        return [
+            pp.make_arbitrary_grad(
+                channel=c,
+                waveform=waveform[:, i] * gamma,
+                first=first[i] * gamma,
+                last=last[i] * gamma,
+                max_grad=max_grad,
+                max_slew=max_slew,
+                system=system,
+            )
+            for i, c in enumerate("xyz")
+        ]
+
+    zeros = np.zeros(3)
+    if rotations is not None:
+        base_readout = make_grads(traj_grad[0], traj_grad[0, 0], traj_grad[0, -1])
+
+    for i, grad_xyz in enumerate(full_grads):
         rf_phase = divmod(rf_phase + rf_spoiling_inc, 360.0)[1]
         rf_pulse.phase_offset = rf_phase / 180 * np.pi
         adc.phase_offset = rf_phase / 180 * np.pi
         seq.add_block(rf_pulse)  # RF pulse
         seq.add_block(delay_before_grad)  # delay to sync TE
-        # Add the gradient waveform, the first/last points are set to 0
-        # to avoid accumulating offsets between shots
+        # The first/last points are set to 0 to avoid accumulating offsets between shots
         # https://github.com/imr-framework/pypulseq/discussions/175
-        seq.add_block(
-            *[
-                pp.make_arbitrary_grad(
-                    channel=c, waveform=grad_xyz[:, i], first=0, last=0, system=system
-                )
-                for i, c in enumerate("xyz")
-            ],
-            adc,
-        )
+        if rotations is None:
+            seq.add_block(*make_grads(grad_xyz, zeros, zeros), adc)
+        else:
+            start, end = traj_grad[i, 0], traj_grad[i, -1]
+            # Not written: raises if the rotated readout exceeds the hardware limits.
+            make_grads(traj_grad[i], start, end)
+            if skip_start:
+                seq.add_block(*make_grads(prephase_grad[i], zeros, start))
+            seq.add_block(*base_readout, adc, rotations[i])
+            if skip_end:
+                seq.add_block(*make_grads(spoiler_grad[i], end, zeros))
         seq.add_block(delay_end_TR)
 
     _check_timings(seq)
