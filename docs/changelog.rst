@@ -89,7 +89,8 @@ Fixes
 - The ``pipe`` density compensation with ``finufft`` and ``cufinufft`` uses a grid
   oversampled by ``osf``, as ``gpunufft`` does, and a kernel of width ``2 / FOV``. The
   grid was not oversampled and the kernel too wide, which gave inaccurate weights. The
-  weights change, also with ``density=True``, and ``osf=1`` is accepted (:gh:`478`).
+  weights change, also with ``density=True``. ``osf=1`` runs with 1.25, with a warning
+  (:gh:`478`).
 
 
 1.7.0 (2026-12-03)
