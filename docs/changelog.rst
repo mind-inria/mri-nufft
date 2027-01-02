@@ -86,6 +86,11 @@ Fixes
 - With ``decim > 1``, the maps of :func:`~mrinufft.extras.espirit` and
   :func:`~mrinufft.extras.pisco` were shifted by a fraction of a voxel along the
   dimensions of odd size, and those of ``pisco`` were not normalized (:gh:`462`).
+- The ``pipe`` density compensation with ``finufft`` and ``cufinufft`` uses a grid
+  oversampled by ``osf``, as ``gpunufft`` does, and a kernel of width ``2 / FOV``. The
+  grid was not oversampled and the kernel too wide, which gave inaccurate weights. The
+  weights change, also with ``density=True``. ``osf=1`` runs with 1.25, with a warning
+  (:gh:`478`).
 
 
 1.7.0 (2026-12-03)
