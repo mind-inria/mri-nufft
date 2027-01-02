@@ -29,6 +29,12 @@ New features
   (:gh:`106`).
 - New tool :func:`~mrinufft.trajectories.orient` to orient any base shot toward a
   set of directions, such as the end points of any 3D radial trajectory (:gh:`106`).
+- :func:`~mrinufft.trajectories.compute_gradient_spectrum` and
+  :func:`~mrinufft.display.display_gradient_spectrum` give the frequency content of
+  the gradients, and :func:`~mrinufft.trajectories.check_forbidden_bands` detects
+  the forbidden frequency bands, that can be set with the new ``forbidden_bands``
+  of :class:`~mrinufft.trajectories.Hardware`. They are set for the new
+  ``SiemensGradient.MAGNETOM_7T`` (:gh:`347`).
 
 Improvements
 ^^^^^^^^^^^^

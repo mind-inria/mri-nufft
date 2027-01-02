@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum, EnumMeta, StrEnum
@@ -193,6 +194,18 @@ class SI:
     gauss = 1e-4  # T to Gauss conversion factor
 
 
+def _check_frequency_bands(
+    bands: Sequence[tuple[float, float]],
+) -> tuple[tuple[float, float], ...]:
+    """Check that the bands are pairs ``0 <= low < high``, and make them hashable."""
+    for band in bands:
+        if np.shape(band) != (2,) or not 0 <= band[0] < band[1] < np.inf:
+            raise ValueError(
+                f"A frequency band must be a pair 0 <= low < high in Hz, got {band}"
+            )
+    return tuple((float(low), float(high)) for low, high in bands)
+
+
 @dataclass(frozen=True)
 class Hardware:
     """
@@ -212,6 +225,10 @@ class Hardware:
         Gradient raster time in seconds. Defaults to 10 us.
     field_strength : float
         Magnetic field strength in Tesla. Defaults to 3.0 T.
+    forbidden_bands : Sequence[tuple[float, float]]
+        Frequency bands ``(low, high)`` in Hz that the gradient waveforms should
+        avoid, typically around the mechanical resonances of the gradient coils.
+        Defaults to no band. See `check_forbidden_bands`.
 
     Attributes
     ----------
@@ -230,6 +247,11 @@ class Hardware:
     These values can be adjusted based on the specific hardware being used for MRI
     acquisition.
 
+    The forbidden bands are specific to each gradient system. They are only provided
+    for the configurations with published values, the other ones have to be set from
+    the documentation of the scanner, e.g. with
+    ``dataclasses.replace(hardware, forbidden_bands=[(low, high)])``.
+
     For convenience, we define several common hardware configurations,
 
     """
@@ -240,6 +262,13 @@ class Hardware:
     min_dwell_time: float = 1 * SI.nano  # s
     grad_raster_time: float = 10 * SI.micro  # s
     field_strength: float = 3.0  # Tesla
+    forbidden_bands: Sequence[tuple[float, float]] = ()  # Hz
+
+    def __post_init__(self):
+        """Validate the forbidden bands, and make them hashable."""
+        object.__setattr__(
+            self, "forbidden_bands", _check_frequency_bands(self.forbidden_bands)
+        )
 
     @property
     def raster_time(self) -> float:
@@ -249,7 +278,11 @@ class Hardware:
 
 # fmt: off
 class SiemensGradient:
-    """Common hardware configurations for Siemens MRI systems."""
+    """Common hardware configurations for Siemens MRI systems.
+
+    ``MAGNETOM_7T`` is the "classic" Magnetom 7T with the SC72 gradient system, with the
+    forbidden bands given in https://doi.org/10.1162/imag_a_00308.
+    """
 
     TERRA          = Hardware(gmax=80*SI.milli, smax=200, field_strength=7)
     TERRAX         = Hardware(gmax=200*SI.milli, smax=200, field_strength=7)
@@ -257,6 +290,8 @@ class SiemensGradient:
     PRISMA         = Hardware(gmax=40*SI.milli, smax=200, field_strength=3)
     CIMA           = Hardware(gmax=200*SI.milli, smax=200, field_strength=3)
     CIMAX          = Hardware(gmax=200*SI.milli, smax=200, field_strength=3)
+    MAGNETOM_7T    = Hardware(gmax=70*SI.milli, smax=200, field_strength=7,
+                              forbidden_bands=((500, 600), (950, 1250)))
 
 # fmt: on
 
