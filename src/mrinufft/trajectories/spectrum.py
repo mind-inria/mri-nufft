@@ -69,8 +69,6 @@ def compute_gradient_spectrum(
 
     freqs = rfftfreq(n_fft, d=acq.raster_time)
     spectrum = np.abs(rfft(gradients, n=n_fft, axis=-2)) / n_samples
-    # The other half of the amplitude is at the negative frequencies, except for the
-    # mean and Nyquist terms.
     spectrum[..., 1 : (n_fft + 1) // 2, :] *= 2
     return freqs, spectrum
 
